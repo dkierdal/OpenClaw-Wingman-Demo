@@ -985,6 +985,7 @@ export async function requestSkillWorkshopRevisionChatSend(
     runId: string;
     sessionKey?: string;
     agentId?: string;
+    scope?: "global";
     targetAgentId?: string;
   },
 ): Promise<ChatSendAck> {
@@ -994,6 +995,7 @@ export async function requestSkillWorkshopRevisionChatSend(
   });
   const payload = await state.client!.request("skills.proposals.requestRevision", {
     ...(params.agentId ? { agentId: normalizeAgentId(params.agentId) } : {}),
+    ...(params.scope ? { scope: params.scope } : {}),
     ...(routing.selectedAgentId ? { targetAgentId: routing.selectedAgentId } : {}),
     proposalId: params.proposalId,
     instructions: params.instructions,

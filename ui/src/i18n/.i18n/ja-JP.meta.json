@@ -32,6 +32,11 @@
     "chat.workspaceFiles.workspace",
     "cron.jobDetail.command",
     "cron.jobDetail.cwd",
+    "skillWorkshop.header.scopeAgent",
+    "skillWorkshop.header.scopeAgentTooltip",
+    "skillWorkshop.header.scopeAria",
+    "skillWorkshop.header.scopeGlobal",
+    "skillWorkshop.header.scopeGlobalTooltip",
     "skillWorkshop.header.useCurrentChat",
     "skillWorkshop.header.useCurrentChatAria",
     "skillWorkshop.header.useCurrentChatTooltip",
@@ -64,12 +69,12 @@
     "workboard.unknownStatus",
     "workboard.viewDetails"
   ],
-  "generatedAt": "2026-06-14T04:03:18.090Z",
+  "generatedAt": "2026-06-15T13:58:21.956Z",
   "locale": "ja-JP",
   "model": "claude-opus-4-8",
   "provider": "anthropic",
-  "sourceHash": "cea79b090b14fca4ad1e3e07dc5dcd7f964b1f199fd028938e41054dc5167457",
-  "totalKeys": 1377,
+  "sourceHash": "19440ff1d81c3e97e4857a9f5a1f0a41560bc4cbf86be068b113dc6dc4ef30d8",
+  "totalKeys": 1382,
   "translatedKeys": 1314,
   "workflow": 1
 }
