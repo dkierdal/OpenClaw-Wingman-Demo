@@ -173,6 +173,7 @@ import {
   isUnauthorizedTextSlashCommand,
   resolveSourceReplyVisibilityPolicy,
 } from "./source-reply-delivery-mode.js";
+import { stageRemoteInboundMediaIfNeeded } from "./stage-remote-inbound-media.js";
 import { resolveStoredModelOverride } from "./stored-model-override.js";
 import { resolveRunTypingPolicy } from "./typing-policy.js";
 
@@ -1542,6 +1543,19 @@ export async function dispatchReplyFromConfig(
     ensureRuntimePluginsLoaded({ config: cfg, workspaceDir });
   });
   const hookRunner = getGlobalHookRunner();
+  // Stage remote inbound media before the hook context and plugin-bound inbound
+  // claim metadata are derived below, so the claim (and the Codex localImage it
+  // becomes) carries the local cache path instead of the unreachable remote host
+  // path. Must run before deriveInboundMessageHookContext; MediaStaged keeps the
+  // later get-reply staging from restaging the same attachment.
+  await traceReplyPhase("reply.stage_remote_media_for_dispatch", () =>
+    stageRemoteInboundMediaIfNeeded({
+      ctx,
+      cfg,
+      sessionKey: acpDispatchSessionKey,
+      workspaceDir,
+    }),
+  );
 
   // Extract message context for hooks (plugin and internal)
   const timestamp =
