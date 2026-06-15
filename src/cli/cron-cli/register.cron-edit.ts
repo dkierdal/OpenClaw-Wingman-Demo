@@ -89,7 +89,7 @@ export function registerCronEditCommand(cron: Command) {
       .option("--wake <mode>", "Wake mode (now|next-heartbeat)")
       .option(
         "--at <when>",
-        "Set one-shot time (ISO, offset-less uses --tz) or duration like 20m",
+        "Set one-shot time (ISO, HH:MM[:SS], or duration like 20m; --tz for offset-less)",
       )
       .option("--every <duration>", "Set interval duration like 10m")
       .option("--cron <expr>", "Set cron expression")
