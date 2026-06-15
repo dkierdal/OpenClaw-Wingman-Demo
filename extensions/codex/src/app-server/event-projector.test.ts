@@ -1092,29 +1092,33 @@ describe("CodexAppServerEventProjector", () => {
       ]),
     );
 
-    const progressEvents = onAgentEvent.mock.calls
+    const commentaryEvents = onAgentEvent.mock.calls
       .map((call) => call[0])
-      .filter((event) => event.stream === "item" && event.data.kind === "preamble");
+      .filter((event) => event.stream === "assistant" && event.data.phase === "commentary");
 
     expect(onPartialReply).not.toHaveBeenCalled();
-    expect(progressEvents.map((event) => event.data)).toEqual([
+    expect(commentaryEvents.map((event) => event.data)).toEqual([
       {
         itemId: "msg-commentary",
-        kind: "preamble",
-        title: "Preamble",
-        phase: "update",
-        progressText: "Checking",
+        phase: "commentary",
+        text: "Checking",
+        delta: "Checking",
         source: "codex-app-server",
       },
       {
         itemId: "msg-commentary",
-        kind: "preamble",
-        title: "Preamble",
-        phase: "update",
-        progressText: "Checking the app-server stream",
+        phase: "commentary",
+        text: "Checking the app-server stream",
+        delta: " the app-server stream",
         source: "codex-app-server",
       },
     ]);
+    // The lane move keeps commentary out of item/preamble events entirely.
+    expect(
+      onAgentEvent.mock.calls
+        .map((call) => call[0])
+        .filter((event) => event.stream === "item" && event.data.kind === "preamble"),
+    ).toEqual([]);
 
     const result = projector.buildResult(buildEmptyToolTelemetry());
     expect(result.assistantTexts).toEqual(["final answer"]);

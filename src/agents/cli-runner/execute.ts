@@ -590,6 +590,15 @@ export async function executePreparedCliRun(
                 },
               });
             },
+            onThinkingDelta: ({ text, delta }) => {
+              // Emit-always: thinking always reaches the agent-event bus and the
+              // session archive; /reasoning and /verbose gate only presentation.
+              emitAgentEvent({
+                runId: params.runId,
+                stream: "thinking",
+                data: { text, delta },
+              });
+            },
             onToolUseStart: emitCliToolUseStart,
             onToolResult: emitCliToolResult,
             onCommentaryText:
@@ -639,6 +648,13 @@ export async function executePreparedCliRun(
                       context.backendResolved.textTransforms?.output,
                     ),
                   },
+                });
+              },
+              onThinkingDelta: ({ text, delta }) => {
+                emitAgentEvent({
+                  runId: params.runId,
+                  stream: "thinking",
+                  data: { text, delta },
                 });
               },
               onToolUseStart: emitCliToolUseStart,

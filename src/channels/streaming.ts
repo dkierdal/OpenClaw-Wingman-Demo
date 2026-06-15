@@ -223,6 +223,7 @@ export type ChannelProgressDraftLineInput =
   | {
       event: "item";
       itemId?: string;
+      toolCallId?: string;
       itemKind?: string;
       title?: string;
       name?: string;
@@ -443,17 +444,24 @@ export function buildChannelProgressDraftLine(
 ): ChannelProgressDraftLine | undefined {
   switch (input.event) {
     case "tool": {
+      const meta =
+        options?.commandText === "status" && isCommandToolName(input.name)
+          ? undefined
+          : inferToolMeta(input.name, input.args, options?.detailMode);
+      if (input.name && !meta && input.phase && input.phase !== "start") {
+        // Mid-call phases without tool detail carry no new information; a bare
+        // label here would replace the richer line already keyed to this call.
+        return undefined;
+      }
       return buildNamedProgressLine(
         input.event,
         input.name,
-        [
-          options?.commandText === "status" && isCommandToolName(input.name)
-            ? undefined
-            : inferToolMeta(input.name, input.args, options?.detailMode),
-          input.phase && !input.name ? input.phase : undefined,
-        ],
+        [meta, input.phase && !input.name ? input.phase : undefined],
         options,
-        { id: input.itemId ?? input.toolCallId },
+        // toolCallId is the call identity shared across tool, item, and
+        // command-output streams; itemId is envelope-specific (tool:X, cmd:X)
+        // and would split one call into parallel draft lines.
+        { id: input.toolCallId ?? input.itemId },
       );
     }
     case "item": {
@@ -469,14 +477,15 @@ export function buildChannelProgressDraftLine(
       }
       if (name) {
         return buildNamedProgressLine(input.event, name, [meta], options, {
-          id: input.itemId,
+          id: input.toolCallId ?? input.itemId,
           status: input.status,
         });
       }
       const text = compactStrings([meta, input.title]).at(0);
+      const lineId = input.toolCallId ?? input.itemId;
       return text
         ? {
-            ...(input.itemId ? { id: input.itemId } : {}),
+            ...(lineId ? { id: lineId } : {}),
             kind: input.event,
             text,
             label: input.title?.trim() || input.itemKind?.trim() || "Update",
@@ -520,9 +529,11 @@ export function buildChannelProgressDraftLine(
       return buildNamedProgressLine(
         input.event,
         input.name ?? "exec",
-        [status, input.title],
+        // Call text leads so the completion edit reads as the start line
+        // gaining a status suffix, not as a different line.
+        [input.title, status],
         options,
-        { id: input.itemId ?? input.toolCallId, status },
+        { id: input.toolCallId ?? input.itemId, status },
       );
     }
     case "patch": {
@@ -534,7 +545,7 @@ export function buildChannelProgressDraftLine(
         input.name ?? "apply_patch",
         patchMetas(input),
         options,
-        { id: input.itemId ?? input.toolCallId },
+        { id: input.toolCallId ?? input.itemId },
       );
     }
   }
@@ -717,7 +728,7 @@ export function resolveChannelStreamingPreviewToolProgress(
 
 export function resolveChannelStreamingProgressCommentary(
   entry: StreamingCompatEntry | null | undefined,
-  defaultValue = false,
+  defaultValue = true,
 ): boolean {
   const config = getChannelStreamingConfigObject(entry);
   if (resolveChannelPreviewStreamMode(entry, "partial") !== "progress") {
@@ -725,6 +736,18 @@ export function resolveChannelStreamingProgressCommentary(
   }
   const progress = asObjectRecord(config?.progress);
   return asBoolean(progress?.commentary) ?? defaultValue;
+}
+
+export function resolveChannelStreamingProgressThinking(
+  entry: StreamingCompatEntry | null | undefined,
+  defaultValue = true,
+): boolean {
+  const config = getChannelStreamingConfigObject(entry);
+  if (resolveChannelPreviewStreamMode(entry, "partial") !== "progress") {
+    return false;
+  }
+  const progress = asObjectRecord(config?.progress);
+  return asBoolean(progress?.thinking) ?? defaultValue;
 }
 
 export function resolveChannelStreamingPreviewCommandText(
