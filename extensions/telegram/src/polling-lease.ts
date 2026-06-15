@@ -158,11 +158,20 @@ export async function acquireTelegramPollingLease(
     }
 
     if (!existing.abortSignal?.aborted) {
-      throw createDuplicatePollingError({
-        accountId: opts.accountId,
-        existing,
-        tokenFingerprint: fingerprint,
-      });
+      // If the existing lease is stale (owner process likely crashed),
+      // allow replacement instead of throwing. This prevents a permanent
+      // crash loop when a polling worker exits without aborting its signal.
+      const STALE_LEASE_REPLACE_MS = 5 * 60 * 1000;
+      const ageMs = Date.now() - existing.startedAt;
+      if (ageMs < STALE_LEASE_REPLACE_MS) {
+        throw createDuplicatePollingError({
+          accountId: opts.accountId,
+          existing,
+          tokenFingerprint: fingerprint,
+        });
+      }
+      registry.delete(fingerprint);
+      continue;
     }
 
     waitedForPrevious = true;
