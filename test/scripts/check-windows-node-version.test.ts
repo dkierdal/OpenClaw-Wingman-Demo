@@ -46,6 +46,12 @@ describe("parseX64HashFromSha256Manifest", () => {
       "595a78a223f771adbaead34d56b190f5be5f97222d7707f8013ff4cc81d26983",
     );
   });
+
+  it("returns the same digest on repeated parses of the same manifest", () => {
+    const expected = "595a78a223f771adbaead34d56b190f5be5f97222d7707f8013ff4cc81d26983";
+    expect(parseX64HashFromSha256Manifest(V202661_SHA256_MANIFEST)).toBe(expected);
+    expect(parseX64HashFromSha256Manifest(V202661_SHA256_MANIFEST)).toBe(expected);
+  });
 });
 
 describe("parseX64HashFromReleaseBody", () => {
@@ -62,12 +68,24 @@ describe("compareWindowsNodeVersions", () => {
     expect(lag).toBe(3);
     expect(lag).toBeGreaterThan(2);
   });
+
+  it("classifies ahead major/minor bundled versions as negative lag", () => {
+    expect(compareWindowsNodeVersions("0.7.0", "0.6.3")).toBeLessThan(0);
+    expect(compareWindowsNodeVersions("0.6.4", "0.6.3")).toBe(-1);
+    expect(compareWindowsNodeVersions("1.0.0", "0.9.9")).toBeLessThan(0);
+  });
 });
 
 describe("classifyVersionLag", () => {
   it("treats small patch lag as acceptable by default", () => {
     expect(classifyVersionLag(2, 2)).toBe("acceptable");
     expect(classifyVersionLag(3, 2)).toBe("patch-lag");
+  });
+
+  it("treats negative lag as ahead", () => {
+    expect(classifyVersionLag(-1, 2)).toBe("ahead");
+    expect(classifyVersionLag(-100, 2)).toBe("ahead");
+    expect(classifyVersionLag(-1000, 2)).toBe("ahead");
   });
 });
 
@@ -96,5 +114,17 @@ describe("resolveBundledWindowsNodeVersion", () => {
     expect(resolved.x64Hash).toBe(
       "595a78a223f771adbaead34d56b190f5be5f97222d7707f8013ff4cc81d26983",
     );
+  });
+
+  it("falls back to the release-body x64 hash when the manifest is unavailable", () => {
+    const resolved = resolveBundledWindowsNodeVersion({
+      releaseBody: V202661_RELEASE_BODY_SNIPPET,
+      sha256Manifest: "",
+    });
+
+    expect(resolved.x64Hash).toBe(
+      "595a78a223f771adbaead34d56b190f5be5f97222d7707f8013ff4cc81d26983",
+    );
+    expect(resolved.version).toBe("0.6.0");
   });
 });

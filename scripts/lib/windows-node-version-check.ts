@@ -4,7 +4,7 @@ const WINDOWS_HUB_SOURCE_RELEASE_PATTERN =
   /Windows Hub source release:\s*https:\/\/github\.com\/openclaw\/openclaw-windows-node\/releases\/tag\/v?([\d.]+)/iu;
 const WINDOWS_NODE_AT_PATTERN = /openclaw-windows-node@(?:v?)([\d.]+)/iu;
 const SHA256_VERSION_COMMENT_PATTERN = /#\s*Version:\s*(v?[\d.]+)/iu;
-const SHA256_SUMS_X64_PATTERN = /^([a-f0-9]{64})\s+OpenClawCompanion-Setup-x64\.exe\s*$/gim;
+const SHA256_SUMS_X64_PATTERN = /^([a-f0-9]{64})\s+OpenClawCompanion-Setup-x64\.exe\s*$/im;
 const RELEASE_BODY_X64_HASH_PATTERN = /Windows Hub x64 SHA-256:\s*`?([a-f0-9]{64})`?/iu;
 const TAG_VERSION_PATTERN = /v?([\d.]+)/u;
 
@@ -74,10 +74,10 @@ export function compareWindowsNodeVersions(current: string, latest: string): num
   const latestParts = parseVersionParts(latest);
 
   if (latestParts.major !== currentParts.major) {
-    return 1000;
+    return latestParts.major > currentParts.major ? 1000 : -1000;
   }
   if (latestParts.minor !== currentParts.minor) {
-    return 100;
+    return latestParts.minor > currentParts.minor ? 100 : -100;
   }
   return latestParts.patch - currentParts.patch;
 }

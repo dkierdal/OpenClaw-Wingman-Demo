@@ -150,7 +150,7 @@ function Get-X64HashFromManifest {
 function Get-X64HashFromReleaseBody {
     param([string]$Body)
 
-    if ($Body -match "Windows Hub x64 SHA-256:\s*`?([a-f0-9]{64})`?") {
+    if ($Body -match 'Windows Hub x64 SHA-256:\s*`?([a-f0-9]{64})`?') {
         return $Matches[1].ToLowerInvariant()
     }
 
@@ -224,10 +224,16 @@ function Compare-Versions {
     $latestParts = Get-VersionParts $Latest
 
     if ($latestParts.Major -ne $currentParts.Major) {
-        return 1000
+        if ($latestParts.Major -gt $currentParts.Major) {
+            return 1000
+        }
+        return -1000
     }
     if ($latestParts.Minor -ne $currentParts.Minor) {
-        return 100
+        if ($latestParts.Minor -gt $currentParts.Minor) {
+            return 100
+        }
+        return -100
     }
 
     return $latestParts.Patch - $currentParts.Patch
