@@ -2,7 +2,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isRecord as isJsonObject } from "@openclaw/normalization-core/record-coerce";
-import { listAgentIds, resolveAgentDir, resolveDefaultAgentId } from "../agents/agent-scope.js";
+import {
+  listAgentIds,
+  resolveAgentConfig,
+  resolveAgentDir,
+  resolveDefaultAgentId,
+} from "../agents/agent-scope.js";
 import { resolveAuthProfileDatabasePath } from "../agents/auth-profiles/sqlite.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { formatErrorMessage } from "../infra/errors.js";
@@ -82,9 +87,16 @@ export function listAgentModelsJsonPaths(
     }
   }
 
+  // Agents with a custom agentDir resolve via resolveAgentDir (which honors that
+  // override). Agents without one are scoped to the provided stateDir rather than
+  // the ambient process env, mirroring the default-agent seed above.
   for (const agentId of listAgentIds(config)) {
-    const agentDir = resolveAgentDir(config, agentId);
-    paths.add(path.join(resolveUserPath(agentDir), "models.json"));
+    const configuredDir = resolveAgentConfig(config, agentId)?.agentDir?.trim();
+    if (configuredDir) {
+      paths.add(path.join(resolveUserPath(resolveAgentDir(config, agentId)), "models.json"));
+      continue;
+    }
+    paths.add(path.join(resolvedStateDir, "agents", agentId, "agent", "models.json"));
   }
 
   return [...paths];
