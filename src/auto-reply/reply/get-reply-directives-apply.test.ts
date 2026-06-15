@@ -64,6 +64,7 @@ describe("resolveDirectiveStatusModelRef", () => {
     const parentSessionKey = "agent:main:telegram:group:parent";
     const sessionKey = "agent:main:telegram:group:child";
     const sessionEntry = {
+      sessionId: "child-parent-pinned",
       updatedAt: Date.now(),
       parentSessionKey,
     };
@@ -75,6 +76,7 @@ describe("resolveDirectiveStatusModelRef", () => {
       sessionStore: {
         [sessionKey]: sessionEntry,
         [parentSessionKey]: {
+          sessionId: "parent-pinned",
           updatedAt: Date.now(),
           providerOverride: "anthropic",
           modelOverride: "claude-opus-4-6",
@@ -102,6 +104,7 @@ describe("resolveDirectiveStatusModelRef", () => {
     const parentSessionKey = "agent:main:telegram:group:model-parent";
     const sessionKey = "agent:main:telegram:group:child";
     const sessionEntry = {
+      sessionId: "child-model-parent",
       updatedAt: Date.now(),
     };
 
@@ -116,6 +119,7 @@ describe("resolveDirectiveStatusModelRef", () => {
       sessionStore: {
         [sessionKey]: sessionEntry,
         [parentSessionKey]: {
+          sessionId: "model-parent-pinned",
           updatedAt: Date.now(),
           providerOverride: "anthropic",
           modelOverride: "claude-opus-4-6",
@@ -142,10 +146,11 @@ describe("resolveDirectiveStatusModelRef", () => {
   it("resolves channel-scoped unpinned selection after /model default", () => {
     const sessionKey = "agent:main:telegram:group:room-1";
     const sessionEntry = {
+      sessionId: "channel-scoped-selection",
       updatedAt: Date.now(),
       channel: "telegram",
       groupId: "room-1",
-      chatType: "group",
+      chatType: "group" as const,
     };
 
     const resolved = resolveDirectiveStatusModelRef({
@@ -181,6 +186,7 @@ describe("resolveDirectiveStatusModelRef", () => {
   it("falls back to the configured default after /model default when no inherited override applies", () => {
     const sessionKey = "agent:main:telegram:direct:user-1";
     const sessionEntry = {
+      sessionId: "default-fallback",
       updatedAt: Date.now(),
     };
 
@@ -210,6 +216,7 @@ describe("resolveDirectiveStatusModelRef", () => {
     const parentSessionKey = "agent:main:telegram:group:model-parent";
     const sessionKey = "agent:main:telegram:group:child";
     const sessionEntry = {
+      sessionId: "child-allowlist-blocked",
       updatedAt: Date.now(),
     };
 
@@ -223,6 +230,7 @@ describe("resolveDirectiveStatusModelRef", () => {
       sessionStore: {
         [sessionKey]: sessionEntry,
         [parentSessionKey]: {
+          sessionId: "parent-allowlist-blocked",
           updatedAt: Date.now(),
           providerOverride: "anthropic",
           modelOverride: "claude-opus-4-6",
@@ -250,6 +258,7 @@ describe("resolveDirectiveStatusModelRef", () => {
     const parentSessionKey = "agent:main:telegram:group:model-parent";
     const sessionKey = "agent:main:telegram:group:child";
     const sessionEntry = {
+      sessionId: "child-provider-wildcard",
       updatedAt: Date.now(),
     };
 
@@ -263,6 +272,7 @@ describe("resolveDirectiveStatusModelRef", () => {
       sessionStore: {
         [sessionKey]: sessionEntry,
         [parentSessionKey]: {
+          sessionId: "parent-provider-wildcard",
           updatedAt: Date.now(),
           providerOverride: "openai",
           modelOverride: "gpt-added-after-startup",
