@@ -1338,11 +1338,19 @@ export async function runEmbeddedAttempt(
         : undefined;
     const toolSearchTargetTranscriptProjections: ToolSearchTargetTranscriptProjection[] = [];
     const cronCreatorToolAllowlist: CronCreatorToolAllowlistEntry[] = [];
+    const initialToolHookExternalContent = detectToolHookExternalContentProvenance([params.prompt]);
+    const promptToolHookContext: HookContext = {
+      agentId: sessionAgentId,
+      ...(initialToolHookExternalContent
+        ? { externalContent: initialToolHookExternalContent }
+        : {}),
+    };
     const toolsRaw = !shouldConstructTools
       ? []
       : (() => {
           const allTools = createOpenClawCodingTools({
             agentId: sessionAgentId,
+            beforeToolCallHookContext: promptToolHookContext,
             ...buildEmbeddedAttemptToolRunContext({ ...params, trace: runTrace }),
             exec: {
               ...params.execOverrides,
@@ -1741,7 +1749,6 @@ export async function runEmbeddedAttempt(
     });
     const uncompactedEffectiveTools = [...uncompactedToolSchemaProjection.tools];
     let effectiveTools = uncompactedEffectiveTools;
-    const initialToolHookExternalContent = detectToolHookExternalContentProvenance([params.prompt]);
     const catalogToolHookContext: HookContext = {
       agentId: sessionAgentId,
       config: params.config,
