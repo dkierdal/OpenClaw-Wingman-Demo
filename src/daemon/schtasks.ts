@@ -586,6 +586,34 @@ function findNodeHostProcessPid(
   return null;
 }
 
+function findGatewayTaskProcessPid(
+  entries: WindowsProcessSnapshotEntry[],
+  port: number,
+  installedArguments: string[],
+): number | null {
+  if (!installedArguments.length) {
+    return null;
+  }
+  for (const entry of entries) {
+    const commandLine = normalizeLowercaseStringOrEmpty(entry.CommandLine ?? "");
+    if (!commandLine) {
+      continue;
+    }
+    const argv = parseCmdScriptCommandLine(entry.CommandLine ?? "");
+    if (
+      parsePortFromProgramArguments(argv) !== port ||
+      !matchesInstalledProgramArguments(argv, installedArguments)
+    ) {
+      continue;
+    }
+    const pid = getSnapshotProcessId(entry);
+    if (pid) {
+      return pid;
+    }
+  }
+  return null;
+}
+
 async function resolveScheduledTaskNodeHostProcess(env: GatewayServiceEnv): Promise<{
   pid: number;
   port: number;
@@ -1025,30 +1053,32 @@ async function shouldFallbackScheduledTaskLaunch(params: {
     state: "running" | "not-yet-run" | "other";
     signature: string;
   }> => {
-    const runtime = await readScheduledTaskRuntime(params.env).catch(() => null);
-    if (runtime?.status === "running") {
+    try {
+      await assertSchtasksAvailable();
+    } catch {
+      return { state: "other", signature: "" };
+    }
+    const taskName = resolveTaskName(params.env);
+    const res = await execSchtasks(["/Query", "/TN", taskName, "/V", "/FO", "LIST"]);
+    if (res.code !== 0) {
       return {
-        state: "running",
-        signature: [runtime.state, runtime.lastRunTime, runtime.lastRunResult, runtime.detail]
-          .filter(Boolean)
-          .join("|"),
+        state: "other",
+        signature: (res.stderr || res.stdout).trim(),
       };
     }
-    const normalizedResult = normalizeTaskResultCode(runtime?.lastRunResult);
+    const parsed = parseSchtasksQuery(res.stdout || "");
+    const derived = deriveScheduledTaskRuntimeStatus(parsed);
+    const signature = [parsed.status, parsed.lastRunTime, parsed.lastRunResult, derived.detail]
+      .filter(Boolean)
+      .join("|");
+    if (derived.status === "running") {
+      return { state: "running", signature };
+    }
+    const normalizedResult = normalizeTaskResultCode(parsed.lastRunResult);
     if (normalizedResult && NOT_YET_RUN_RESULT_CODES.has(normalizedResult)) {
-      return {
-        state: "not-yet-run",
-        signature: [runtime?.state, runtime?.lastRunTime, runtime?.lastRunResult, runtime?.detail]
-          .filter(Boolean)
-          .join("|"),
-      };
+      return { state: "not-yet-run", signature };
     }
-    return {
-      state: "other",
-      signature: [runtime?.state, runtime?.lastRunTime, runtime?.lastRunResult, runtime?.detail]
-        .filter(Boolean)
-        .join("|"),
-    };
+    return { state: "other", signature };
   };
 
   const hasLaunchEvidence = async (): Promise<boolean> => {
@@ -1059,12 +1089,6 @@ async function shouldFallbackScheduledTaskLaunch(params: {
       parsePositivePort(command?.environment?.OPENCLAW_GATEWAY_PORT) ??
       resolveConfiguredGatewayPort(params.env);
     const manageGatewayPort = shouldManageGatewayListenerPort(params.env);
-    if (manageGatewayPort && taskPort) {
-      const listenerPids = await resolveScheduledTaskGatewayListenerPids(taskPort);
-      if (listenerPids.length > 0) {
-        return true;
-      }
-    }
 
     const scriptPathNeedle = normalizeLowercaseStringOrEmpty(
       params.scriptPath.replaceAll("/", "\\"),
@@ -1096,17 +1120,9 @@ async function shouldFallbackScheduledTaskLaunch(params: {
         : false;
     }
 
-    return entries.some((entry) => {
-      const commandLine = normalizeLowercaseStringOrEmpty(entry.CommandLine ?? "");
-      if (!commandLine) {
-        return false;
-      }
-      const argv = parseCmdScriptCommandLine(entry.CommandLine ?? "");
-      return (
-        isGatewayArgv(argv, { allowGatewayBinary: true }) &&
-        parsePortFromProgramArguments(argv) === taskPort
-      );
-    });
+    return installedArguments?.length
+      ? findGatewayTaskProcessPid(entries, taskPort, installedArguments) != null
+      : false;
   };
 
   const initial = await readLaunchObservation();
