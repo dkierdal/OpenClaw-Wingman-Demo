@@ -631,7 +631,7 @@ export async function handleDirectiveOnly(
     const label = `${modelSelection.provider}/${modelSelection.model}`;
     const labelWithAlias = modelSelection.alias ? `${modelSelection.alias} (${label})` : label;
     parts.push(
-      modelSelection.isDefault
+      modelSelection.isDefault && modelSelection.preserveDefaultSelectionSource === false
         ? `Model reset to default (${labelWithAlias}).`
         : `Model set to ${labelWithAlias} for this session.`,
     );

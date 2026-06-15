@@ -1565,6 +1565,24 @@ describe("handleDirectiveOnly model persist behavior (fixes #1435)", () => {
     expect(sessionEntry.liveModelSwitchPending).toBe(true);
   });
 
+  it("acknowledges combined explicit configured-default directives as a session pin", async () => {
+    const sessionEntry = createSessionEntry();
+
+    const result = await handleDirectiveOnly(
+      createHandleParams({
+        directives: parseInlineDirectives("/model anthropic/claude-opus-4-6 /think low"),
+        sessionEntry,
+      }),
+    );
+
+    expect(result?.text).toContain("Model set to anthropic/claude-opus-4-6 for this session.");
+    expect(result?.text ?? "").not.toContain("Model reset to default");
+    expect(result?.text).toContain("Thinking level set to low.");
+    expect(sessionEntry.providerOverride).toBe("anthropic");
+    expect(sessionEntry.modelOverride).toBe("claude-opus-4-6");
+    expect(sessionEntry.modelOverrideSource).toBe("user");
+  });
+
   it("clears the session model selection for /model default", async () => {
     const sessionEntry = createSessionEntry({
       providerOverride: "openai",
