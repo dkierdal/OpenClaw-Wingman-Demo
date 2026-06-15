@@ -290,6 +290,7 @@ export type SessionEntry = {
   chatType?: SessionChatType;
   thinkingLevel?: string;
   fastMode?: boolean;
+  streamingMode?: import("../types.base.js").StreamingMode;
   verboseLevel?: string;
   traceLevel?: string;
   reasoningLevel?: string;

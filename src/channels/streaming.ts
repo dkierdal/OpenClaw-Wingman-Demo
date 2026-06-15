@@ -69,7 +69,7 @@ function normalizeStreamingMode(value: unknown): string | null {
   return normalized || null;
 }
 
-function parsePreviewStreamingMode(value: unknown): StreamingMode | null {
+export function parsePreviewStreamingMode(value: unknown): StreamingMode | null {
   const normalized = normalizeStreamingMode(value);
   if (
     normalized === "off" ||
@@ -858,7 +858,13 @@ export function resolveChannelStreamingNativeTransport(
 export function resolveChannelPreviewStreamMode(
   entry: StreamingCompatEntry | null | undefined,
   defaultMode: "off" | "partial",
+  options: { sessionMode?: unknown } = {},
 ): StreamingMode {
+  const sessionMode = parsePreviewStreamingMode(options.sessionMode);
+  if (sessionMode) {
+    return sessionMode;
+  }
+
   const parsedStreaming = parsePreviewStreamingMode(
     getChannelStreamingConfigObject(entry)?.mode ?? entry?.streaming,
   );
