@@ -65,6 +65,7 @@ import {
 import { inferToolMetaFromArgs } from "./embedded-agent-utils.js";
 import { parseExecApprovalResultText } from "./exec-approval-result.js";
 import type { AgentEvent } from "./runtime/index.js";
+import { resolveExecCommandExcerpt } from "./tool-display-exec.js";
 import { buildToolMutationState, isSameToolMutationAction } from "./tool-mutation.js";
 import { normalizeToolName } from "./tool-policy.js";
 
@@ -235,11 +236,13 @@ function buildToolCallSummary(
   replaySafe: boolean,
 ): ToolCallSummary {
   const mutation = buildToolMutationState(toolName, args, meta);
+  const commandExcerpt = resolveExecCommandExcerpt(toolName, args);
   return {
     meta,
     replaySafe: replaySafe && !mutation.mutatingAction,
     mutatingAction: mutation.mutatingAction,
     actionFingerprint: mutation.actionFingerprint,
+    ...(commandExcerpt ? { commandExcerpt } : {}),
     fileTarget: mutation.fileTarget,
   };
 }
@@ -1283,6 +1286,7 @@ export async function handleToolExecutionEnd(
       middlewareError: isMiddlewareToolResultError(sanitizedResult) || undefined,
       mutatingAction: callSummary?.mutatingAction,
       actionFingerprint: callSummary?.actionFingerprint,
+      commandExcerpt: callSummary?.commandExcerpt,
       fileTarget: callSummary?.fileTarget,
     };
   } else if (ctx.state.lastToolError) {
