@@ -1211,7 +1211,7 @@ export function createOpenClawCodingTools(options?: {
   options?.recordToolPrepStage?.("schema-normalization");
   const loopDetection = resolveToolLoopDetectionConfig({ cfg: options?.config, agentId });
   const hookContext = {
-    ...(options?.beforeToolCallHookContext ?? {}),
+    ...options?.beforeToolCallHookContext,
     ...(agentId ? { agentId } : {}),
     ...(options?.config ? { config: options.config } : {}),
     ...(codingRoot ? { cwd: codingRoot } : {}),
