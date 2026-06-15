@@ -145,7 +145,7 @@ import { resolveEffectiveReplyRoute } from "./effective-reply-route.js";
 import { withFullRuntimeReplyConfig } from "./get-reply-fast-path.js";
 import type { ReplySessionBinding } from "./get-reply.types.js";
 import { claimInboundDedupe, commitInboundDedupe, releaseInboundDedupe } from "./inbound-dedupe.js";
-import { hasInboundAudio, hasInboundMedia } from "./inbound-media.js";
+import { hasInboundAudio } from "./inbound-media.js";
 import { resolveOriginMessageProvider } from "./origin-routing.js";
 import { waitForReplyDispatcherIdle } from "./reply-dispatcher.js";
 import type {
@@ -173,6 +173,7 @@ import {
   isUnauthorizedTextSlashCommand,
   resolveSourceReplyVisibilityPolicy,
 } from "./source-reply-delivery-mode.js";
+import { stageRemoteInboundMediaIfNeeded } from "./stage-remote-inbound-media.js";
 import { resolveStoredModelOverride } from "./stored-model-override.js";
 import { resolveRunTypingPolicy } from "./typing-policy.js";
 
@@ -290,9 +291,6 @@ const runtimePluginsLoader = createLazyImportLoader(
 const replyMediaPathsRuntimeLoader = createLazyImportLoader(
   () => import("./reply-media-paths.runtime.js"),
 );
-const stageSandboxMediaRuntimeLoader = createLazyImportLoader(
-  () => import("./stage-sandbox-media.runtime.js"),
-);
 
 function loadRouteReplyRuntime() {
   return routeReplyRuntimeLoader.load();
@@ -316,40 +314,6 @@ function loadRuntimePlugins() {
 
 function loadReplyMediaPathsRuntime() {
   return replyMediaPathsRuntimeLoader.load();
-}
-
-function loadStageSandboxMediaRuntime() {
-  return stageSandboxMediaRuntimeLoader.load();
-}
-
-async function stageRemoteInboundMediaForDispatchIfNeeded(params: {
-  ctx: FinalizedMsgContext;
-  cfg: OpenClawConfig;
-  sessionKey?: string;
-  workspaceDir: string;
-}): Promise<boolean> {
-  if (
-    !params.sessionKey ||
-    params.ctx.MediaStaged ||
-    !normalizeOptionalString(params.ctx.MediaRemoteHost) ||
-    !hasInboundMedia(params.ctx)
-  ) {
-    return false;
-  }
-
-  const { stageSandboxMedia } = await loadStageSandboxMediaRuntime();
-  const result = await stageSandboxMedia({
-    ctx: params.ctx,
-    sessionCtx: params.ctx,
-    cfg: params.cfg,
-    sessionKey: params.sessionKey,
-    workspaceDir: params.workspaceDir,
-  });
-  if (result.staged.size === 0) {
-    return false;
-  }
-  params.ctx.MediaStaged = true;
-  return true;
 }
 
 function formatSuppressedReplyPayloadForLog(reply: ReplyPayload): string {
@@ -1579,8 +1543,13 @@ export async function dispatchReplyFromConfig(
     ensureRuntimePluginsLoaded({ config: cfg, workspaceDir });
   });
   const hookRunner = getGlobalHookRunner();
+  // Stage remote inbound media before the hook context and plugin-bound inbound
+  // claim metadata are derived below, so the claim (and the Codex localImage it
+  // becomes) carries the local cache path instead of the unreachable remote host
+  // path. Must run before deriveInboundMessageHookContext; MediaStaged keeps the
+  // later get-reply staging from restaging the same attachment.
   await traceReplyPhase("reply.stage_remote_media_for_dispatch", () =>
-    stageRemoteInboundMediaForDispatchIfNeeded({
+    stageRemoteInboundMediaIfNeeded({
       ctx,
       cfg,
       sessionKey: acpDispatchSessionKey,
