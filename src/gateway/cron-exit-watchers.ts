@@ -49,6 +49,27 @@ function isWatchableExitJob(job: CronJob): boolean {
   return job.enabled && job.schedule.kind === "on-exit";
 }
 
+/**
+ * Resolve the shell used to run a watched on-exit command. Platform-aware so a
+ * native Windows gateway (no `bash` on PATH) can still use `on-exit` instead of
+ * silently failing every watcher: `cmd.exe` on Windows (via `ComSpec` when set),
+ * `bash -lc` on POSIX (unchanged). Tests/callers can still override via
+ * `params.shell`. `platform` is a parameter so both branches are unit-testable.
+ */
+export function resolveExitWatchShell(platform: NodeJS.Platform = process.platform): {
+  command: string;
+  argsFor: (command: string) => string[];
+} {
+  if (platform === "win32") {
+    return {
+      command: process.env.ComSpec ?? "cmd.exe",
+      // /d skip AutoRun, /s strip outer quotes, /c run then exit.
+      argsFor: (command: string) => ["/d", "/s", "/c", command],
+    };
+  }
+  return { command: "bash", argsFor: (command: string) => ["-lc", command] };
+}
+
 export function createCronExitWatchers(params: {
   getProcessSupervisor: () => ProcessSupervisor;
   /**
@@ -64,13 +85,10 @@ export function createCronExitWatchers(params: {
    */
   fireOnExit: (job: CronJob, exit: { exitCode: number | null }) => void | Promise<void>;
   logger: Logger;
-  /** Shell used to run the watched command (default: bash -lc). */
+  /** Shell used to run the watched command (default: platform shell — cmd.exe on Windows, bash -lc on POSIX). */
   shell?: { command: string; argsFor: (command: string) => string[] };
 }): CronExitWatchers {
-  const shell = params.shell ?? {
-    command: "bash",
-    argsFor: (command: string) => ["-lc", command],
-  };
+  const shell = params.shell ?? resolveExitWatchShell();
   // jobId -> watcher state. `armToken` identifies the current arm so an async
   // spawn/wait that loses ownership (the job was cancelled or re-armed for a
   // changed command) becomes a no-op. The slot is reserved synchronously in
