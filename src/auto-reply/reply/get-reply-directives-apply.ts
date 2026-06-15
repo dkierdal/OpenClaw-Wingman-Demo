@@ -1,5 +1,11 @@
-import { resolvePersistedOverrideModelRef } from "../../agents/model-selection.js";
+import { isModelKeyAllowedBySet } from "../../agents/model-selection-shared.js";
+import {
+  modelKey,
+  normalizeProviderId,
+  resolveModelRefFromString,
+} from "../../agents/model-selection.js";
 // Applies parsed directives to session state, config overrides, and run options.
+import { resolveChannelModelOverride } from "../../channels/model-overrides.js";
 import type { SessionEntry, SessionScope } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { enqueueSystemEvent } from "../../infra/system-events.js";
@@ -15,6 +21,7 @@ import type { InlineDirectives } from "./directive-handling.parse.js";
 import { clearInlineDirectives } from "./get-reply-directives-utils.js";
 import type { ModelDirectiveSelection } from "./model-selection-directive.js";
 import type { createModelSelectionState } from "./model-selection.js";
+import { resolveStoredModelOverride } from "./stored-model-override.js";
 import type { TypingController } from "./typing.js";
 
 type AgentDefaults = NonNullable<OpenClawConfig["agents"]>["defaults"];
@@ -85,6 +92,83 @@ export function formatModelDirectiveSelectionEvent(params: {
     params.modelSelection.preserveDefaultSelectionSource === false
     ? `Model reset to default (${params.labelWithAlias}).`
     : `Model set to ${params.labelWithAlias} for this session.`;
+}
+
+export function resolveDirectiveStatusModelRef(params: {
+  cfg: OpenClawConfig;
+  ctx: MsgContext;
+  sessionEntry?: SessionEntry;
+  sessionStore: Record<string, SessionEntry>;
+  sessionKey: string;
+  defaultProvider: string;
+  defaultModel: string;
+  aliasIndex: ApplyInlineDirectivesFastLaneParams["aliasIndex"];
+  allowedModelKeys: ReadonlySet<string>;
+  hasModelAllowlist: boolean;
+  provider: string;
+  model: string;
+  preferDefaultFallback: boolean;
+}): { provider: string; model: string } {
+  const isAllowedModelRef = (provider: string | undefined, model: string) =>
+    !params.hasModelAllowlist ||
+    isModelKeyAllowedBySet(
+      params.allowedModelKeys,
+      modelKey(normalizeProviderId(provider ?? params.defaultProvider), model),
+    );
+  const parentSessionKey = params.ctx.ModelParentSessionKey ?? params.ctx.ParentSessionKey;
+  const storedOverride = resolveStoredModelOverride({
+    sessionEntry: params.sessionEntry,
+    sessionStore: params.sessionStore,
+    sessionKey: params.sessionKey,
+    parentSessionKey: params.sessionEntry?.parentSessionKey ?? parentSessionKey,
+    defaultProvider: params.defaultProvider,
+  });
+  if (
+    storedOverride?.model &&
+    isAllowedModelRef(storedOverride.provider ?? params.defaultProvider, storedOverride.model)
+  ) {
+    return {
+      provider: storedOverride.provider ?? params.defaultProvider,
+      model: storedOverride.model,
+    };
+  }
+
+  const channelOverride = resolveChannelModelOverride({
+    cfg: params.cfg,
+    channel:
+      params.sessionEntry?.channel ??
+      params.sessionEntry?.origin?.provider ??
+      (typeof params.ctx.OriginatingChannel === "string"
+        ? params.ctx.OriginatingChannel
+        : undefined) ??
+      params.ctx.Provider,
+    groupId: params.sessionEntry?.groupId,
+    groupChatType: params.sessionEntry?.chatType ?? params.ctx.ChatType,
+    groupChannel: params.sessionEntry?.groupChannel ?? params.ctx.GroupChannel,
+    groupSubject: params.sessionEntry?.subject ?? params.ctx.GroupSubject,
+    parentSessionKey: params.sessionEntry?.parentSessionKey ?? parentSessionKey,
+  });
+  const resolvedChannelOverride = channelOverride
+    ? resolveModelRefFromString({
+        raw: channelOverride.model,
+        defaultProvider: params.defaultProvider,
+        aliasIndex: params.aliasIndex,
+      })
+    : null;
+  if (resolvedChannelOverride) {
+    if (
+      isAllowedModelRef(resolvedChannelOverride.ref.provider, resolvedChannelOverride.ref.model)
+    ) {
+      return {
+        provider: resolvedChannelOverride.ref.provider,
+        model: resolvedChannelOverride.ref.model,
+      };
+    }
+  }
+
+  return params.preferDefaultFallback
+    ? { provider: params.defaultProvider, model: params.defaultModel }
+    : { provider: params.provider, model: params.model };
 }
 
 export type ApplyDirectiveResult =
@@ -366,15 +450,21 @@ export async function applyInlineDirectiveOverrides(params: {
     if (directives.hasStatusDirective && allowTextCommands && command.isAuthorizedSender) {
       const { buildStatusReply } = await loadCommandsStatus();
       const targetSessionEntry = sessionStore[sessionKey] ?? sessionEntry;
-      const statusStoredModel = resolvePersistedOverrideModelRef({
+      const { provider: statusProvider, model: statusModel } = resolveDirectiveStatusModelRef({
+        cfg,
+        ctx,
+        sessionEntry: targetSessionEntry,
+        sessionStore,
+        sessionKey,
         defaultProvider,
-        overrideProvider: targetSessionEntry?.providerOverride,
-        overrideModel: targetSessionEntry?.modelOverride,
+        defaultModel,
+        aliasIndex,
+        allowedModelKeys: modelState.allowedModelKeys,
+        hasModelAllowlist: Boolean(agentCfg?.models && Object.keys(agentCfg.models).length > 0),
+        provider,
+        model,
+        preferDefaultFallback: directives.hasModelDirective,
       });
-      const statusFallbackProvider = directives.hasModelDirective ? defaultProvider : provider;
-      const statusFallbackModel = directives.hasModelDirective ? defaultModel : model;
-      const statusProvider = statusStoredModel?.provider ?? statusFallbackProvider;
-      const statusModel = statusStoredModel?.model ?? statusFallbackModel;
       statusReply = await buildStatusReply({
         cfg,
         command,
