@@ -14,6 +14,7 @@ import {
   configureSqliteConnectionPragmas,
   type SqliteWalMaintenance,
 } from "../infra/sqlite-wal.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
 import { normalizeAgentId } from "../routing/session-key.js";
 import type { DB as OpenClawAgentKyselyDatabase } from "./openclaw-agent-db.generated.js";
 import { resolveOpenClawAgentSqlitePath } from "./openclaw-agent-db.paths.js";
@@ -37,6 +38,9 @@ export { resolveOpenClawAgentSqlitePath } from "./openclaw-agent-db.paths.js";
 const OPENCLAW_AGENT_SCHEMA_VERSION = 1;
 const OPENCLAW_AGENT_DB_DIR_MODE = 0o700;
 const OPENCLAW_AGENT_DB_FILE_MODE = 0o600;
+
+const agentDbLog = createSubsystemLogger("state/agent-db");
+const agentDbChmodWarnedTargets = new Set<string>();
 
 /** Open per-agent SQLite database handle plus lifecycle maintenance. */
 export type OpenClawAgentDatabase = {
@@ -84,6 +88,42 @@ function assertSupportedAgentSchemaVersion(db: DatabaseSync, pathname: string): 
   }
 }
 
+function enforcePrivateAgentDbChmodSync(target: string, mode: number): void {
+  let chmodFailure: { error: unknown; text: string } | undefined;
+  try {
+    chmodSync(target, mode);
+  } catch (err) {
+    if (process.platform === "win32") {
+      throw new Error(
+        `OpenClaw agent database ${target} stores credentials and cannot be hardened on this Windows volume (${String(err)}). Windows file modes do not reflect NTFS ACLs, so OpenClaw cannot prove the credential store stays private on a network-backed or SMB location. Move the agent database to a local NTFS path by setting OPENCLAW_STATE_DIR.`,
+        { cause: err },
+      );
+    }
+    chmodFailure = { error: err, text: String(err) };
+  }
+  if (process.platform === "win32") {
+    return;
+  }
+  const resultingMode = statSync(target).mode & 0o777;
+  if ((resultingMode & 0o077) !== 0) {
+    const reason = chmodFailure?.text ?? "chmod reported success without changing the mode";
+    throw new Error(
+      `OpenClaw agent database ${target} stores credentials and cannot be made private on this volume (mode ${resultingMode.toString(8)}; ${reason}). Move the agent database to a filesystem that enforces private permissions by setting OPENCLAW_STATE_DIR to a local directory.`,
+      chmodFailure ? { cause: chmodFailure.error } : undefined,
+    );
+  }
+  if (!chmodFailure) {
+    return;
+  }
+  if (agentDbChmodWarnedTargets.has(target)) {
+    return;
+  }
+  agentDbChmodWarnedTargets.add(target);
+  agentDbLog.warn(
+    `agent database ${target} is already private; skipped chmod rejected by this volume: ${chmodFailure.text}`,
+  );
+}
+
 function ensureOpenClawAgentDatabasePermissions(
   pathname: string,
   options: OpenClawAgentDatabaseOptions,
@@ -98,11 +138,11 @@ function ensureOpenClawAgentDatabasePermissions(
   mkdirSync(dir, { recursive: true, mode: OPENCLAW_AGENT_DB_DIR_MODE });
   // Default agent state is private by contract; custom pre-existing dirs keep caller ownership.
   if (isDefaultAgentDatabase || !dirExisted) {
-    chmodSync(dir, OPENCLAW_AGENT_DB_DIR_MODE);
+    enforcePrivateAgentDbChmodSync(dir, OPENCLAW_AGENT_DB_DIR_MODE);
   }
   for (const candidate of resolveSqliteDatabaseFilePaths(pathname)) {
     if (existsSync(candidate)) {
-      chmodSync(candidate, OPENCLAW_AGENT_DB_FILE_MODE);
+      enforcePrivateAgentDbChmodSync(candidate, OPENCLAW_AGENT_DB_FILE_MODE);
     }
   }
 }
@@ -278,6 +318,7 @@ export function openOpenClawAgentDatabase(
         synchronous: "NORMAL",
       });
       ensureAgentSchema(db, agentId, pathname);
+      ensureOpenClawAgentDatabasePermissions(pathname, databaseOptions);
       return maintenance;
     } catch (err) {
       maintenance?.close();
@@ -285,7 +326,6 @@ export function openOpenClawAgentDatabase(
       throw err;
     }
   })();
-  ensureOpenClawAgentDatabasePermissions(pathname, databaseOptions);
   const database = { agentId, db, path: pathname, walMaintenance };
   cachedDatabases.set(pathname, database);
   registerAgentDatabase({ agentId, path: pathname, env: options.env });
