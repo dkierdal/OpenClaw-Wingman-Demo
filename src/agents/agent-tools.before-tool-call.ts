@@ -67,11 +67,7 @@ import {
   recordStructuredReplaySafeToolCall,
   structuredReplaySafeToolCallIds,
 } from "./agent-tools.before-tool-call.state.js";
-import {
-  detectToolHookExternalContentProvenance,
-  mergeToolHookExternalContentProvenance,
-  refreshHookContextExternalContentFromToolResult,
-} from "./tool-hook-external-content.js";
+import { refreshHookContextExternalContentFromToolResult } from "./tool-hook-external-content.js";
 export {
   consumeAdjustedParamsForToolCall,
   consumePreExecutionBlockedToolCall,
