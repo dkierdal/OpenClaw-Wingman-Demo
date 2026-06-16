@@ -9,6 +9,11 @@ import {
   channelRouteCompactKey,
   channelRouteDedupeKey,
 } from "../../../plugin-sdk/channel-route.js";
+import {
+  getGatewayDrainingStartedAt,
+  isGatewayDrainInternalContext,
+  runWithGatewayDrainInternalContext,
+} from "../../../process/command-queue.js";
 import { defaultRuntime } from "../../../runtime.js";
 import { createUserTurnTranscriptRecorder } from "../../../sessions/user-turn-transcript.js";
 import { resolveGlobalMap } from "../../../shared/global-singleton.js";
@@ -672,6 +677,32 @@ async function drainOverflowSummaryGroup(params: {
   return true;
 }
 
+function shouldRunFollowupDuringGatewayDrain(run: FollowupRun): boolean {
+  if (run.allowDuringGatewayDrain || isGatewayDrainInternalContext()) {
+    return true;
+  }
+  const drainingStartedAt = getGatewayDrainingStartedAt();
+  return drainingStartedAt !== undefined && run.enqueuedAt <= drainingStartedAt;
+}
+
+async function runFollowupWithDrainContext(
+  run: FollowupRun,
+  runFollowup: (run: FollowupRun) => Promise<void>,
+): Promise<void> {
+  if (!shouldRunFollowupDuringGatewayDrain(run)) {
+    await runFollowup(run);
+    return;
+  }
+  await runWithGatewayDrainInternalContext(async () => {
+    await runFollowup({ ...run, allowDuringGatewayDrain: true });
+  });
+}
+
+function queueWasAcceptedBeforeGatewayDrain(lastEnqueuedAt: number): boolean {
+  const drainingStartedAt = getGatewayDrainingStartedAt();
+  return drainingStartedAt !== undefined && lastEnqueuedAt <= drainingStartedAt;
+}
+
 export function scheduleFollowupDrain(
   key: string,
   runFollowup: (run: FollowupRun) => Promise<void>,
@@ -688,6 +719,9 @@ export function scheduleFollowupDrain(
     return;
   }
   const effectiveRunFollowup = FOLLOWUP_RUN_CALLBACKS.get(key) ?? runFollowup;
+  const runTrustedFollowup = async (run: FollowupRun) => {
+    await runFollowupWithDrainContext(run, effectiveRunFollowup);
+  };
   // Cache callback only when a drain actually starts. Avoid keeping stale
   // callbacks around from finalize calls where no queue work is pending.
   rememberFollowupDrainCallback(key, effectiveRunFollowup);
@@ -738,9 +772,34 @@ export function scheduleFollowupDrain(
             collectState,
             isCrossChannel,
             items: queue.items,
-            run: effectiveRunFollowup,
+            run: runTrustedFollowup,
           });
           if (collectDrainResult === "empty") {
+            const summaryOnly = previewRestorableQueueSummaryPrompt({
+              state: queue,
+              noun: "message",
+            });
+            const summaryOnlyPrompt = summaryOnly.prompt;
+            const run = queue.lastRun;
+            if (summaryOnlyPrompt && run) {
+              await runWithDeferredSummaryRestore(summaryOnly.restore, async () => {
+                await runWithSummarySourceCleanup(queue, async () => {
+                  await runTrustedFollowup({
+                    prompt: summaryOnlyPrompt,
+                    run,
+                    enqueuedAt: Date.now(),
+                    allowDuringGatewayDrain: queueWasAcceptedBeforeGatewayDrain(
+                      queue.lastEnqueuedAt,
+                    ),
+                    ...collectSummaryRuntimeMetadata([]),
+                    ...collectQueuedImages(queue.items),
+                  });
+                });
+              });
+              clearFollowupQueueSummaryState(queue);
+              continue;
+            }
+            summaryOnly.restore?.();
             break;
           }
           if (collectDrainResult === "drained") {
@@ -748,11 +807,34 @@ export function scheduleFollowupDrain(
           }
 
           const items = queue.items.slice();
+          const summaryResult = previewRestorableQueueSummaryPrompt({
+            state: queue,
+            noun: "message",
+          });
+          const summary = summaryResult.prompt;
           const contextGroups = splitCollectItemsByDeliveryContext(items);
           if (contextGroups.length === 0) {
-            break;
+            const run = queue.lastRun;
+            if (!summary || !run) {
+              summaryResult.restore?.();
+              break;
+            }
+            await runWithDeferredSummaryRestore(summaryResult.restore, async () => {
+              await runWithSummarySourceCleanup(queue, async () => {
+                await runTrustedFollowup({
+                  prompt: summary,
+                  run,
+                  enqueuedAt: Date.now(),
+                  allowDuringGatewayDrain: queueWasAcceptedBeforeGatewayDrain(queue.lastEnqueuedAt),
+                  ...collectSummaryRuntimeMetadata([]),
+                });
+              });
+            });
+            clearFollowupQueueSummaryState(queue);
+            continue;
           }
 
+          let pendingSummary = summary;
           for (const groupItems of contextGroups) {
             const groupSource = groupItems.at(-1);
             const run = groupSource?.run ?? queue.lastRun;
@@ -764,10 +846,11 @@ export function scheduleFollowupDrain(
             const prompt = buildCollectPrompt({
               title: "[Queued messages while agent was busy]",
               items: groupItems,
+              summary: pendingSummary,
               renderItem: renderCollectItem,
             });
             const drainGroup = async () => {
-              await effectiveRunFollowup({
+              await runTrustedFollowup({
                 prompt,
                 run,
                 messageId:
@@ -777,15 +860,63 @@ export function scheduleFollowupDrain(
                 ...routing,
                 ...collectRuntimeMetadata(groupItems),
                 ...collectQueuedImages(groupItems),
+                allowDuringGatewayDrain: groupItems.some(shouldRunFollowupDuringGatewayDrain),
               });
             };
-            await drainGroup();
+            if (pendingSummary) {
+              await runWithDeferredSummaryRestore(summaryResult.restore, async () => {
+                await runWithSummarySourceCleanup(queue, drainGroup);
+              });
+            } else {
+              await drainGroup();
+            }
             removeQueuedItemsByRef(queue.items, groupItems);
+            if (pendingSummary) {
+              clearFollowupQueueSummaryState(queue);
+              pendingSummary = undefined;
+            }
           }
           continue;
         }
 
-        if (!(await drainNextQueueItem(queue.items, effectiveRunFollowup))) {
+        const summaryResult = previewRestorableQueueSummaryPrompt({
+          state: queue,
+          noun: "message",
+        });
+        const summaryPrompt = summaryResult.prompt;
+        if (summaryPrompt) {
+          const run = queue.lastRun;
+          if (!run) {
+            summaryResult.restore?.();
+            break;
+          }
+          if (
+            !(await runWithDeferredSummaryRestore(summaryResult.restore, async () =>
+              drainNextQueueItem(queue.items, async (item) => {
+                await runWithSummarySourceCleanup(queue, async () => {
+                  await runTrustedFollowup({
+                    prompt: summaryPrompt,
+                    run,
+                    enqueuedAt: Date.now(),
+                    allowDuringGatewayDrain: shouldRunFollowupDuringGatewayDrain(item),
+                    originatingChannel: item.originatingChannel,
+                    originatingTo: item.originatingTo,
+                    originatingAccountId: item.originatingAccountId,
+                    originatingThreadId: item.originatingThreadId,
+                    ...collectSummaryRuntimeMetadata([item]),
+                    ...collectQueuedImages([item]),
+                  });
+                });
+              }),
+            ))
+          ) {
+            break;
+          }
+          clearFollowupQueueSummaryState(queue);
+          continue;
+        }
+
+        if (!(await drainNextQueueItem(queue.items, runTrustedFollowup))) {
           break;
         }
       }
