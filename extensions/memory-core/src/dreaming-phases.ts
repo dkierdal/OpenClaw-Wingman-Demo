@@ -41,6 +41,7 @@ import { textSimilarity as snippetSimilarity } from "./memory/tokenize.js";
 import {
   filterLiveShortTermRecallEntries,
   readLightStagedKeys,
+  readPhaseSignalEntries,
   readShortTermRecallEntries,
   recordDreamingPhaseSignals,
   recordRemConsideredPhaseSignals,
@@ -415,6 +416,8 @@ type DailyIngestionFileState = {
   mtimeMs: number;
   size: number;
   lastDreamingDayIngested?: string;
+  /** Hash of content after stripping managed dreaming lines. */
+  strippedHash?: string;
 };
 
 function parseDailyMemoryFileName(fileName: string): DailyMemoryFile | null {
@@ -1221,6 +1224,7 @@ async function collectDailyIngestionBatches(params: {
       nextFiles[relativePath] = {
         ...fingerprint,
         lastDreamingDayIngested: previousDreamingDay,
+        strippedHash: previous?.strippedHash,
       };
       continue;
     }
@@ -1236,6 +1240,22 @@ async function collectDailyIngestionBatches(params: {
       continue;
     }
     const lines = stripManagedDailyDreamingLines(raw.split(/\r?\n/));
+    const strippedHash = createHash("sha1").update(lines.join("\n")).digest("hex").slice(0, 16);
+    // If only the managed dreaming block changed (e.g. light-phase wrote a
+    // new summary), the stripped content hash stays the same.  Skip
+    // re-ingestion so recordShortTermRecalls does not advance lastRecalledAt
+    // with a false "new recall" signal that defeats the freshness gate.
+    if (
+      previous?.strippedHash === strippedHash &&
+      previousDreamingDay === params.ingestionDreamingDay
+    ) {
+      nextFiles[relativePath] = {
+        ...fingerprint,
+        lastDreamingDayIngested: previousDreamingDay,
+        strippedHash,
+      };
+      continue;
+    }
     const chunks = buildDailySnippetChunks(lines, perFileCap);
     const results: MemorySearchResult[] = [];
     for (const chunk of chunks) {
@@ -1259,6 +1279,7 @@ async function collectDailyIngestionBatches(params: {
     nextFiles[relativePath] = {
       ...fingerprint,
       lastDreamingDayIngested: params.ingestionDreamingDay,
+      strippedHash,
     };
     if (total >= totalCap) {
       break;
@@ -1703,8 +1724,29 @@ async function runLightDreaming(params: {
       lookbackDays: params.config.lookbackDays,
     }),
   });
+  // Filter entries already emitted in a prior light-phase cycle and not
+  // recalled again since.  This prevents the work-summary block from
+  // repeating verbatim across consecutive cycles when the same entries
+  // remain within the lookback window.  See #72096.
+  const phaseSignals = await readPhaseSignalEntries({
+    workspaceDir: params.workspaceDir,
+    nowMs,
+  });
+  const freshEntries = recentEntries.filter((entry) => {
+    const signal = phaseSignals[entry.key];
+    if (!signal?.lastLightAt) {
+      return true; // never emitted → include
+    }
+    const lastLightMs = Date.parse(signal.lastLightAt);
+    const lastRecalledMs = Date.parse(entry.lastRecalledAt);
+    if (!Number.isFinite(lastLightMs) || !Number.isFinite(lastRecalledMs)) {
+      return true; // malformed timestamps → include conservatively
+    }
+    // Include only if the entry was recalled again after the last emission.
+    return lastRecalledMs > lastLightMs;
+  });
   const rankedEntries = dedupeEntries(
-    recentEntries.toSorted((a, b) => {
+    freshEntries.toSorted((a, b) => {
       const byTime = Date.parse(b.lastRecalledAt) - Date.parse(a.lastRecalledAt);
       if (byTime !== 0) {
         return byTime;
