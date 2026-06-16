@@ -667,6 +667,20 @@ export function handleMessageUpdate(
     return;
   }
 
+  // Native-thinking providers (e.g. deepseek) stream reasoning via thinking_*
+  // events but may switch to the answer without a discrete thinking_end; the
+  // text lane opening is itself the reasoning boundary. Close the stream here so
+  // the channel seals the thought before the final instead of merging the answer
+  // into the last 🧠 block. Tag-based <think> reasoning lives inside text deltas
+  // (partialBlockState.thinking), so skip it there — its end is detected below.
+  if (
+    !suppressMessageToolOnlySourceReplyOutput &&
+    ctx.state.reasoningStreamOpen &&
+    !ctx.state.partialBlockState.thinking
+  ) {
+    emitReasoningEnd(ctx);
+  }
+
   const delta = typeof assistantRecord?.delta === "string" ? assistantRecord.delta : "";
   const content = typeof assistantRecord?.content === "string" ? assistantRecord.content : "";
 
