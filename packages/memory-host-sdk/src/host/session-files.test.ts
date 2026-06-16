@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import {
   buildSessionEntry,
   listSessionFilesForAgent,
+  loadSessionTranscriptClassificationForSessionsDir,
   sessionPathForFile,
   type SessionFileEntry,
 } from "./session-files.js";
@@ -56,7 +57,7 @@ function requireSessionEntry(entry: SessionFileEntry | null): SessionFileEntry {
 }
 
 describe("listSessionFilesForAgent", () => {
-  it("includes reset and deleted transcripts in session file listing", async () => {
+  it("includes primary and usage-counted archive transcripts, excludes non-session files", async () => {
     const sessionsDir = path.join(tmpDir, "agents", "main", "sessions");
     fsSync.mkdirSync(path.join(sessionsDir, "archive"), { recursive: true });
 
@@ -65,8 +66,12 @@ describe("listSessionFilesForAgent", () => {
       "active.jsonl.reset.2026-02-16T22-26-33.000Z",
       "active.jsonl.deleted.2026-02-16T22-27-33.000Z",
     ];
-    const excluded = ["active.jsonl.bak.2026-02-16T22-28-33.000Z", "sessions.json", "notes.md"];
-    excluded.push("active.checkpoint.11111111-1111-4111-8111-111111111111.jsonl");
+    const excluded = [
+      "active.jsonl.bak.2026-02-16T22-28-33.000Z",
+      "sessions.json",
+      "notes.md",
+      "active.checkpoint.11111111-1111-4111-8111-111111111111.jsonl",
+    ];
 
     for (const fileName of [...included, ...excluded]) {
       fsSync.writeFileSync(path.join(sessionsDir, fileName), "");
@@ -323,5 +328,152 @@ describe("buildSessionEntry", () => {
 
     const entry = requireSessionEntry(await buildSessionEntry(filePath));
     expect(entry.messageTimestampsMs).toStrictEqual([0]);
+  });
+});
+
+describe("loadSessionTranscriptClassificationForSessionsDir", () => {
+  it("classifies a session with direct cron key as cron-run", () => {
+    const sessionsDir = path.join(tmpDir, "agents", "main", "sessions");
+    fsSync.mkdirSync(sessionsDir, { recursive: true });
+    const sessionFile = path.join(sessionsDir, "cron-run.jsonl");
+    fsSync.writeFileSync(sessionFile, JSON.stringify({ type: "message", message: {} }));
+
+    fsSync.writeFileSync(
+      path.join(sessionsDir, "sessions.json"),
+      JSON.stringify({
+        "agent:main:cron:job-1:run:run-1": {
+          sessionFile,
+        },
+      }),
+    );
+
+    const result = loadSessionTranscriptClassificationForSessionsDir(sessionsDir);
+    expect([...result.cronRunTranscriptPaths]).toEqual([sessionFile]);
+    expect(result.dreamingNarrativeTranscriptPaths.size).toBe(0);
+  });
+
+  it("classifies a subagent via spawnedBy chain to a cron parent", () => {
+    const sessionsDir = path.join(tmpDir, "agents", "main", "sessions");
+    fsSync.mkdirSync(sessionsDir, { recursive: true });
+    const cronSession = path.join(sessionsDir, "cron-run.jsonl");
+    const subSession = path.join(sessionsDir, "sub-agent.jsonl");
+    fsSync.writeFileSync(cronSession, "");
+    fsSync.writeFileSync(subSession, "");
+
+    fsSync.writeFileSync(
+      path.join(sessionsDir, "sessions.json"),
+      JSON.stringify({
+        "agent:main:cron:job-1:run:run-1": {
+          sessionFile: cronSession,
+        },
+        "agent:main:subagent:uuid-1": {
+          sessionFile: subSession,
+          spawnedBy: "agent:main:cron:job-1:run:run-1",
+        },
+      }),
+    );
+
+    const result = loadSessionTranscriptClassificationForSessionsDir(sessionsDir);
+    expect(result.cronRunTranscriptPaths.size).toBe(2);
+  });
+
+  it("classifies a deeply nested subagent chain (subagent→subagent→cron) as cron-run", () => {
+    const sessionsDir = path.join(tmpDir, "agents", "main", "sessions");
+    fsSync.mkdirSync(sessionsDir, { recursive: true });
+    const cronSession = path.join(sessionsDir, "cron-run.jsonl");
+    const sub1Session = path.join(sessionsDir, "sub-1.jsonl");
+    const sub2Session = path.join(sessionsDir, "sub-2.jsonl");
+    for (const f of [cronSession, sub1Session, sub2Session]) {
+      fsSync.writeFileSync(f, "");
+    }
+
+    fsSync.writeFileSync(
+      path.join(sessionsDir, "sessions.json"),
+      JSON.stringify({
+        "agent:main:cron:job-1:run:run-1": { sessionFile: cronSession },
+        "agent:main:subagent:uuid-1": {
+          sessionFile: sub1Session,
+          spawnedBy: "agent:main:cron:job-1:run:run-1",
+        },
+        "agent:main:subagent:uuid-2": {
+          sessionFile: sub2Session,
+          spawnedBy: "agent:main:subagent:uuid-1",
+        },
+      }),
+    );
+
+    const result = loadSessionTranscriptClassificationForSessionsDir(sessionsDir);
+    expect(result.cronRunTranscriptPaths.size).toBe(3);
+  });
+
+  it("does not classify a normal subagent with no cron ancestry", () => {
+    const sessionsDir = path.join(tmpDir, "agents", "main", "sessions");
+    fsSync.mkdirSync(sessionsDir, { recursive: true });
+    const sessionFile = path.join(sessionsDir, "normal.jsonl");
+    fsSync.writeFileSync(sessionFile, "");
+
+    fsSync.writeFileSync(
+      path.join(sessionsDir, "sessions.json"),
+      JSON.stringify({
+        "agent:main:subagent:uuid-1": { sessionFile },
+      }),
+    );
+
+    const result = loadSessionTranscriptClassificationForSessionsDir(sessionsDir);
+    expect(result.cronRunTranscriptPaths.size).toBe(0);
+  });
+
+  it("handles cycles in spawnedBy chain without infinite loop", () => {
+    const sessionsDir = path.join(tmpDir, "agents", "main", "sessions");
+    fsSync.mkdirSync(sessionsDir, { recursive: true });
+    const sessionFile = path.join(sessionsDir, "cyclic.jsonl");
+    fsSync.writeFileSync(sessionFile, "");
+
+    // A → B → A creates a cycle; must not hang.
+    fsSync.writeFileSync(
+      path.join(sessionsDir, "sessions.json"),
+      JSON.stringify({
+        "agent:main:subagent:uuid-a": {
+          sessionFile,
+          spawnedBy: "agent:main:subagent:uuid-b",
+        },
+        "agent:main:subagent:uuid-b": {
+          spawnedBy: "agent:main:subagent:uuid-a",
+        },
+      }),
+    );
+
+    const result = loadSessionTranscriptClassificationForSessionsDir(sessionsDir);
+    // Neither side is cron-descended; uuid-b's resolution is false (no path).
+    expect(result.cronRunTranscriptPaths.size).toBe(0);
+  });
+
+  it("returns empty classification when no sessions.json exists", () => {
+    const sessionsDir = path.join(tmpDir, "agents", "main", "sessions");
+    fsSync.mkdirSync(sessionsDir, { recursive: true });
+
+    const result = loadSessionTranscriptClassificationForSessionsDir(sessionsDir);
+    expect(result.cronRunTranscriptPaths.size).toBe(0);
+    expect(result.dreamingNarrativeTranscriptPaths.size).toBe(0);
+  });
+
+  it("classifies a dreaming narrative session key", () => {
+    const sessionsDir = path.join(tmpDir, "agents", "main", "sessions");
+    fsSync.mkdirSync(sessionsDir, { recursive: true });
+    const sessionFile = path.join(sessionsDir, "dreaming.jsonl");
+    fsSync.writeFileSync(sessionFile, "");
+
+    fsSync.writeFileSync(
+      path.join(sessionsDir, "sessions.json"),
+      JSON.stringify({
+        "agent:main:dreaming-narrative-run-42": {
+          sessionFile,
+        },
+      }),
+    );
+
+    const result = loadSessionTranscriptClassificationForSessionsDir(sessionsDir);
+    expect([...result.dreamingNarrativeTranscriptPaths]).toEqual([sessionFile]);
+    expect(result.cronRunTranscriptPaths.size).toBe(0);
   });
 });
