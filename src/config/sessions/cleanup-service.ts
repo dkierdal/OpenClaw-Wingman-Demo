@@ -21,6 +21,7 @@ import {
 } from "./paths.js";
 import {
   applySessionEntryLifecycleMutation,
+  listSessionEntries,
   type SessionEntryLifecycleRemoval,
 } from "./session-accessor.js";
 import { cloneSessionStoreRecord } from "./store-cache.js";
@@ -31,11 +32,7 @@ import {
   pruneStaleEntries,
   type ResolvedSessionMaintenanceConfig,
 } from "./store-maintenance.js";
-import {
-  loadSessionStore,
-  updateSessionStore,
-  type SessionMaintenanceApplyReport,
-} from "./store.js";
+import { loadSessionStore, type SessionMaintenanceApplyReport } from "./store.js";
 import {
   resolveSessionStoreTargets,
   type SessionStoreTarget,
@@ -641,19 +638,19 @@ export async function purgeAgentSessionStoreEntries(
         ? normalizedAgentId
         : normalizeAgentId(resolveDefaultAgentId(cfg));
     const storePath = resolveStorePath(cfg.session?.store, { agentId: normalizedAgentId });
-    await updateSessionStore(storePath, (store) => {
-      for (const key of Object.keys(store)) {
-        if (
-          resolveStoredSessionOwnerAgentId({
-            cfg,
-            agentId: storeAgentId,
-            sessionKey: key,
-          }) === normalizedAgentId
-        ) {
-          delete store[key];
-        }
+    const removals: SessionEntryLifecycleRemoval[] = [];
+    for (const { sessionKey, entry } of listSessionEntries({ storePath })) {
+      if (
+        resolveStoredSessionOwnerAgentId({
+          cfg,
+          agentId: storeAgentId,
+          sessionKey,
+        }) === normalizedAgentId
+      ) {
+        removals.push({ sessionKey, expectedEntry: entry });
       }
-    });
+    }
+    await applySessionEntryLifecycleMutation({ storePath, removals });
   } catch (err) {
     getLogger().debug("session store purge skipped during agent delete", err);
   }
