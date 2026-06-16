@@ -505,8 +505,60 @@ export function syncTelegramMenuCommands(params: {
     const currentHash = hashCommandList(commandsToRegister);
     const cachedHash = readCachedCommandHash(accountId, botIdentity);
     if (cachedHash === currentHash) {
-      logVerbose("telegram: command menu unchanged; skipping sync");
-      return;
+      // The local hash matches, but the remote Telegram state may have been
+      // cleared (e.g. after an interrupted sync or gateway restart).  Verify
+      // every scope and language variant we write before skipping.  See #92944.
+      // Localized command menus (setMyCommands with language_code) must also
+      // be checked — a stale hash can leave those variants empty.  See #92945.
+      try {
+        // Collect supported language codes from command localizations.
+        const languageCodes = new Set<string>();
+        for (const cmd of commandsToRegister) {
+          if (cmd.descriptionLocalizations) {
+            for (const lang of Object.keys(cmd.descriptionLocalizations)) {
+              const normalized = normalizeTelegramLanguageCode(lang);
+              if (normalized) {
+                languageCodes.add(normalized);
+              }
+            }
+          }
+        }
+
+        let allScopesPopulated = true;
+        for (const scope of TELEGRAM_COMMAND_MENU_SCOPES) {
+          // Check base scope (no language_code).
+          const baseCommands = await bot.api.getMyCommands(
+            scope.options,
+          );
+          if (!baseCommands || baseCommands.length === 0) {
+            allScopesPopulated = false;
+            break;
+          }
+          // Check each localized variant for this scope.
+          for (const langCode of languageCodes) {
+            const langCommands = await bot.api.getMyCommands({
+              ...scope.options,
+              language_code: langCode as LanguageCode,
+            });
+            if (!langCommands || langCommands.length === 0) {
+              allScopesPopulated = false;
+              break;
+            }
+          }
+          if (!allScopesPopulated) {
+            break;
+          }
+        }
+        if (allScopesPopulated) {
+          logVerbose("telegram: command menu unchanged; skipping sync");
+          return;
+        }
+        logVerbose("telegram: command menu hash matches but remote is empty in at least one scope or language variant; re-syncing");
+      } catch {
+        // If getMyCommands fails (network, rate limit, etc.), fall through to
+        // re-sync rather than trusting the stale hash.
+        logVerbose("telegram: getMyCommands failed; re-syncing command menu");
+      }
     }
 
     // Keep delete -> set ordering to avoid stale deletions racing after fresh registrations.
