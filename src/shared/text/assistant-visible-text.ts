@@ -803,7 +803,8 @@ export type AssistantVisibleTextSanitizerProfile =
   | "delivery"
   | "history"
   | "internal-scaffolding"
-  | "tool-progress";
+  | "tool-progress"
+  | "tts";
 
 type AssistantVisibleTextPipelineOptions = {
   finalTrim: ReasoningTagTrim;
