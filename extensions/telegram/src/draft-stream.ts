@@ -6,13 +6,18 @@ import {
 } from "openclaw/plugin-sdk/channel-outbound";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import { buildTelegramThreadParams, type TelegramThreadSpec } from "./bot/helpers.js";
-import { renderTelegramHtmlText, telegramHtmlToPlainTextFallback } from "./format.js";
+import {
+  renderTelegramHtmlText,
+  splitTelegramHtmlChunks,
+  telegramHtmlToPlainTextFallback,
+} from "./format.js";
 import {
   isRecoverableTelegramNetworkError,
   isSafeToRetrySendError,
   isTelegramClientRejection,
   isTelegramMessageNotModifiedError,
   isTelegramRateLimitError,
+  isTelegramRichMethodUnavailableError,
   readTelegramRetryAfterMs,
 } from "./network-errors.js";
 import { TELEGRAM_TEXT_CHUNK_LIMIT } from "./outbound-adapter.js";
@@ -21,6 +26,7 @@ import {
   buildTelegramRichMarkdown,
   getTelegramRichRawApi,
   isTelegramRichMessageWithinStructuralLimits,
+  TELEGRAM_LEGACY_TEXT_LIMIT,
   TELEGRAM_RICH_TEXT_LIMIT,
   type TelegramInputRichMessage,
   type TelegramSendRichMessageParams,
@@ -115,6 +121,32 @@ function normalizeTelegramDraftTransportPreview(
   return {
     text: preview.text,
     plainText: preview.text,
+  };
+}
+
+function capTelegramLegacyTransportPreview(
+  preview: TelegramDraftPreview,
+): TelegramDraftTransportPreview {
+  const transportPreview = normalizeTelegramDraftTransportPreview(preview);
+  if (
+    transportPreview.text.length <= TELEGRAM_LEGACY_TEXT_LIMIT &&
+    transportPreview.plainText.length <= TELEGRAM_LEGACY_TEXT_LIMIT
+  ) {
+    return transportPreview;
+  }
+  if (transportPreview.parseMode === "HTML") {
+    const text =
+      splitTelegramHtmlChunks(transportPreview.text, TELEGRAM_LEGACY_TEXT_LIMIT)[0] ?? "";
+    return {
+      text,
+      parseMode: "HTML",
+      plainText: telegramHtmlToPlainTextFallback(text).slice(0, TELEGRAM_LEGACY_TEXT_LIMIT),
+    };
+  }
+  const text = transportPreview.text.slice(0, TELEGRAM_LEGACY_TEXT_LIMIT);
+  return {
+    text,
+    plainText: text,
   };
 }
 
@@ -220,19 +252,13 @@ export function createTelegramDraftStream(params: {
   let previewRevision = 0;
   let generation = 0;
   let deliveredTextOffset = 0;
+  let richPreviewUnavailable = false;
   type PreviewSendParams = {
     preview: TelegramDraftPreview;
     sendGeneration: number;
   };
-  const sendRenderedMessage = async (preview: TelegramDraftPreview) => {
-    if (richMessages) {
-      return await getTelegramRichRawApi(params.api).sendRichMessage({
-        chat_id: chatId,
-        rich_message: preview.richMessage ?? buildTelegramRichMarkdown(preview.text),
-        ...richMessageParams,
-      });
-    }
-    const transportPreview = normalizeTelegramDraftTransportPreview(preview);
+  const sendLegacyRenderedMessage = async (preview: TelegramDraftPreview) => {
+    const transportPreview = capTelegramLegacyTransportPreview(preview);
     const sendPlain = async () =>
       await params.api.sendMessage(chatId, transportPreview.plainText, sendMessageParams);
     if (transportPreview.parseMode !== "HTML") {
@@ -250,19 +276,79 @@ export function createTelegramDraftStream(params: {
       return await sendPlain();
     }
   };
+  const sendRenderedMessage = async (preview: TelegramDraftPreview) => {
+    if (richMessages) {
+      if (richPreviewUnavailable) {
+        return await sendLegacyRenderedMessage(preview);
+      }
+      try {
+        return await getTelegramRichRawApi(params.api).sendRichMessage({
+          chat_id: chatId,
+          rich_message: preview.richMessage ?? buildTelegramRichMarkdown(preview.text),
+          ...richMessageParams,
+        });
+      } catch (err) {
+        if (!isTelegramRichMethodUnavailableError(err)) {
+          throw err;
+        }
+        richPreviewUnavailable = true;
+        params.warn?.(
+          `telegram rich stream preview unavailable; retrying with message preview: ${formatErrorMessage(
+            err,
+          )}`,
+        );
+        return await sendLegacyRenderedMessage(preview);
+      }
+    }
+    return await sendLegacyRenderedMessage(preview);
+  };
   const sendMessageTransportPreview = async ({
     preview,
     sendGeneration,
   }: PreviewSendParams): Promise<boolean> => {
     const transportPreview = normalizeTelegramDraftTransportPreview(preview);
+    const editLegacyRenderedMessage = async () => {
+      const legacyPreview = capTelegramLegacyTransportPreview(preview);
+      if (legacyPreview.parseMode === "HTML") {
+        try {
+          await params.api.editMessageText(chatId, streamMessageId!, legacyPreview.text, {
+            parse_mode: "HTML" as const,
+          });
+        } catch (err) {
+          if (!isTelegramHtmlParseError(err)) {
+            throw err;
+          }
+          await params.api.editMessageText(chatId, streamMessageId!, legacyPreview.plainText);
+        }
+      } else {
+        await params.api.editMessageText(chatId, streamMessageId!, legacyPreview.text);
+      }
+    };
     if (typeof streamMessageId === "number") {
       streamVisibleSinceMs ??= Date.now();
       if (richMessages) {
-        await getTelegramRichRawApi(params.api).editMessageText({
-          chat_id: chatId,
-          message_id: streamMessageId,
-          rich_message: preview.richMessage ?? buildTelegramRichMarkdown(preview.text),
-        });
+        if (richPreviewUnavailable) {
+          await editLegacyRenderedMessage();
+          return true;
+        }
+        try {
+          await getTelegramRichRawApi(params.api).editMessageText({
+            chat_id: chatId,
+            message_id: streamMessageId,
+            rich_message: preview.richMessage ?? buildTelegramRichMarkdown(preview.text),
+          });
+        } catch (err) {
+          if (!isTelegramRichMethodUnavailableError(err)) {
+            throw err;
+          }
+          richPreviewUnavailable = true;
+          params.warn?.(
+            `telegram rich stream preview edit unavailable; retrying with message preview: ${formatErrorMessage(
+              err,
+            )}`,
+          );
+          await editLegacyRenderedMessage();
+        }
         return true;
       }
       if (transportPreview.parseMode === "HTML") {

@@ -48,6 +48,7 @@ const {
 } = getTelegramSendTestMocks();
 const telegramSendModule = await importTelegramSendModule();
 const { resetLogger, setLoggerOverride } = await import("openclaw/plugin-sdk/runtime-env");
+const { TELEGRAM_LEGACY_TEXT_LIMIT } = await import("./rich-message.js");
 const {
   buildInlineKeyboard,
   createForumTopicTelegram,
@@ -954,6 +955,67 @@ describe("sendMessageTelegram", () => {
     expect(botRawApi.sendRichMessage).toHaveBeenCalledTimes(1);
     const richMessage = botRawApi.sendRichMessage.mock.calls[0]?.[0]?.rich_message;
     expect(richMessage?.html).toContain("<table>");
+  });
+
+  it("falls back to sendMessage when rich text send is unsupported", async () => {
+    botRawApi.sendRichMessage.mockRejectedValueOnce(
+      Object.assign(new Error("Call to 'sendRichMessage' failed! (404: Not Found)"), {
+        error_code: 404,
+      }),
+    );
+    botApi.sendMessage.mockResolvedValue({ message_id: 46, chat: { id: "123" } });
+
+    await sendMessageTelegram("123", "hi **boss**", {
+      cfg: { channels: { telegram: { richMessages: true, linkPreview: false } } },
+      token: "tok",
+    });
+
+    expect(botRawApi.sendRichMessage).toHaveBeenCalledTimes(1);
+    expect(botApi.sendMessage).toHaveBeenCalledWith("123", "hi <b>boss</b>", {
+      link_preview_options: { is_disabled: true },
+      parse_mode: "HTML",
+    });
+  });
+
+  it("re-chunks rich text send fallback to Telegram's legacy text limit", async () => {
+    botRawApi.sendRichMessage.mockRejectedValueOnce(
+      Object.assign(new Error("Call to 'sendRichMessage' failed! (404: Not Found)"), {
+        error_code: 404,
+      }),
+    );
+    botApi.sendMessage.mockResolvedValue({ message_id: 47, chat: { id: "123" } });
+    const text = "A".repeat(TELEGRAM_LEGACY_TEXT_LIMIT + 12);
+
+    await sendMessageTelegram("123", text, {
+      cfg: { channels: { telegram: { richMessages: true } } },
+      token: "tok",
+    });
+
+    expect(botRawApi.sendRichMessage).toHaveBeenCalledTimes(1);
+    expect(botApi.sendMessage).toHaveBeenCalledTimes(2);
+    expect(botApi.sendMessage.mock.calls.every((call) => String(call[1]).length <= 4_096)).toBe(
+      true,
+    );
+  });
+
+  it("does not fall back from ambiguous rich text send network errors", async () => {
+    botRawApi.sendRichMessage.mockRejectedValueOnce(
+      Object.assign(new Error("Network request for 'sendRichMessage' failed!"), {
+        name: "HttpError",
+        error: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
+      }),
+    );
+    botApi.sendMessage.mockResolvedValue({ message_id: 46, chat: { id: "123" } });
+
+    await expect(
+      sendMessageTelegram("123", "hi **boss**", {
+        cfg: { channels: { telegram: { richMessages: true } } },
+        token: "tok",
+      }),
+    ).rejects.toThrow("Network request");
+
+    expect(botRawApi.sendRichMessage).toHaveBeenCalledTimes(1);
+    expect(botApi.sendMessage).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -3454,6 +3516,30 @@ describe("editMessageTelegram", () => {
       parse_mode: "HTML",
     });
     expect(botRawApi.editMessageText).not.toHaveBeenCalled();
+  });
+
+  it("falls back to text edit when rich edit is unsupported", async () => {
+    botRawApi.editMessageText.mockRejectedValueOnce(
+      Object.assign(
+        new Error("Call to 'editMessageText' failed! (400: Bad Request: method not found)"),
+        {
+          error_code: 400,
+        },
+      ),
+    );
+    botApi.editMessageText.mockResolvedValue({ message_id: 1, chat: { id: "123" } });
+
+    await editMessageTelegram("123", 1, "**edited**", {
+      token: "tok",
+      cfg: { channels: { telegram: { richMessages: true } } },
+      linkPreview: false,
+    });
+
+    expect(botRawApi.editMessageText).toHaveBeenCalledTimes(1);
+    expect(botApi.editMessageText).toHaveBeenCalledWith("123", 1, "<b>edited</b>", {
+      link_preview_options: { is_disabled: true },
+      parse_mode: "HTML",
+    });
   });
 
   it("edits complex text as formatted HTML", async () => {
