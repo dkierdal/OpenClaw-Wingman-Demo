@@ -2637,7 +2637,7 @@ describe("createTelegramBot", () => {
           token: "tok",
           config: startupConfig,
           ...(optionGroupAllowFrom ? { groupAllowFrom: optionGroupAllowFrom } : {}),
-          runtime: { error: runtimeError },
+          runtime: { log: vi.fn(), error: runtimeError, exit: vi.fn() },
           telegramTransport: {
             fetch: mediaFetch as typeof fetch,
             sourceFetch: mediaFetch as typeof fetch,
