@@ -108,7 +108,6 @@ export function loadProjectContextFiles(options: {
   const ancestorContextFiles: Array<{ path: string; content: string }> = [];
 
   let currentDir = resolvedCwd;
-  const root = resolve("/");
 
   while (true) {
     const contextFile = loadContextFileFromDir(currentDir);
@@ -117,7 +116,9 @@ export function loadProjectContextFiles(options: {
       seenPaths.add(contextFile.path);
     }
 
-    if (currentDir === root) {
+    // Stop traversing at the workspace root — do not walk into ancestor
+    // directories outside the agent's workspace boundary.
+    if (currentDir === resolvedCwd) {
       break;
     }
 
