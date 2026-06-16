@@ -102,10 +102,30 @@ async function findSystemSystemdUnitPath(env: GatewayServiceEnv): Promise<string
   return null;
 }
 
-export type InstalledSystemdGatewayScope = {
+export type InstalledSystemdGatewayConflict = {
   scope: SystemdUnitScope;
   unitName: string;
   unitPath: string;
+};
+
+export type InstalledSystemdGatewayScope = InstalledSystemdGatewayConflict & {
+  conflictingUnit?: InstalledSystemdGatewayConflict;
+};
+
+type RetiredSystemdGatewayConflict = InstalledSystemdGatewayConflict & {
+  active: boolean;
+  enabled: boolean;
+};
+
+type RetiredUserSystemdGatewayConflict = InstalledSystemdGatewayConflict & {
+  active: boolean;
+  enabled: boolean;
+};
+
+type SystemdUserInstallArtifactSnapshot = {
+  path: string;
+  content: string | null;
+  mode: number | null;
 };
 
 async function findMarkerOwnedSystemSystemdUnit(): Promise<{
@@ -139,28 +159,92 @@ async function findMarkerOwnedSystemSystemdUnit(): Promise<{
   return null;
 }
 
-export async function findInstalledSystemdGatewayScope(
+async function readSystemdUnitLiveState(
   env: GatewayServiceEnv,
-): Promise<InstalledSystemdGatewayScope | null> {
-  const canonicalUnitName = `${resolveSystemdServiceName(env)}.service`;
+  unitName: string,
+  scope: SystemdUnitScope,
+): Promise<{ active: boolean; enabled: boolean }> {
+  const run = (args: string[]) =>
+    scope === "system" ? execSystemctl(args, env) : execSystemctlUser(env, args);
+  const active = await run(["is-active", "--quiet", unitName]);
+  const enabled = await run(["is-enabled", unitName]);
+  return { active: active.code === 0, enabled: enabled.code === 0 };
+}
+
+async function isSystemdUnitActiveOrEnabled(
+  env: GatewayServiceEnv,
+  unitName: string,
+  scope: SystemdUnitScope,
+): Promise<boolean> {
+  const run = (args: string[]) =>
+    scope === "system" ? execSystemctl(args, env) : execSystemctlUser(env, args);
+  const active = await run(["is-active", "--quiet", unitName]);
+  if (active.code === 0) {
+    return true;
+  }
+  const enabled = await run(["is-enabled", unitName]);
+  return enabled.code === 0;
+}
+
+async function readUserSystemdGatewayUnit(
+  env: GatewayServiceEnv,
+  canonicalUnitName: string,
+): Promise<InstalledSystemdGatewayConflict | null> {
   let userPath: string | null;
   try {
     userPath = resolveSystemdUnitPath(env);
   } catch {
-    userPath = null;
+    return null;
   }
-  if (userPath) {
-    try {
-      await fs.access(userPath);
-      return { scope: "user", unitName: canonicalUnitName, unitPath: userPath };
-    } catch {}
+  try {
+    await fs.access(userPath);
+  } catch {
+    return null;
   }
+  return { scope: "user", unitName: canonicalUnitName, unitPath: userPath };
+}
+
+async function chooseInstalledSystemdGatewayUnit(params: {
+  env: GatewayServiceEnv;
+  userUnit: InstalledSystemdGatewayConflict | null;
+  systemUnit: InstalledSystemdGatewayConflict | null;
+}): Promise<InstalledSystemdGatewayScope | null> {
+  const { env, userUnit, systemUnit } = params;
+  if (!userUnit || !systemUnit) {
+    return userUnit ?? systemUnit;
+  }
+  const systemOwnsGateway = await isSystemdUnitActiveOrEnabled(
+    env,
+    systemUnit.unitName,
+    "system",
+  ).catch(() => false);
+  return systemOwnsGateway
+    ? { ...systemUnit, conflictingUnit: userUnit }
+    : { ...userUnit, conflictingUnit: systemUnit };
+}
+
+export async function findInstalledSystemdGatewayScope(
+  env: GatewayServiceEnv,
+): Promise<InstalledSystemdGatewayScope | null> {
+  const canonicalUnitName = `${resolveSystemdServiceName(env)}.service`;
+  const userUnit = await readUserSystemdGatewayUnit(env, canonicalUnitName);
   const systemPath = await findSystemSystemdUnitPath(env);
-  if (systemPath) {
-    return { scope: "system", unitName: canonicalUnitName, unitPath: systemPath };
+  const systemUnit = systemPath
+    ? ({ scope: "system", unitName: canonicalUnitName, unitPath: systemPath } as const)
+    : null;
+  const selected = await chooseInstalledSystemdGatewayUnit({ env, userUnit, systemUnit });
+  if (selected?.scope === "system") {
+    return selected;
   }
   const owned = await findMarkerOwnedSystemSystemdUnit();
-  return owned ? { scope: "system", unitName: owned.unitName, unitPath: owned.unitPath } : null;
+  if (!owned) {
+    return selected;
+  }
+  return await chooseInstalledSystemdGatewayUnit({
+    env,
+    userUnit,
+    systemUnit: { scope: "system", unitName: owned.unitName, unitPath: owned.unitPath },
+  });
 }
 
 export { enableSystemdUserLinger, readSystemdUserLingerStatus };
@@ -799,6 +883,101 @@ async function assertSystemdAvailable(env: GatewayServiceEnv = process.env as Ga
   throw new Error(`systemctl --user unavailable: ${detail || "unknown error"}`.trim());
 }
 
+async function readLiveSystemdGatewayConflict(
+  env: GatewayServiceEnv,
+  unit: { unitName: string; unitPath: string },
+): Promise<RetiredSystemdGatewayConflict | null> {
+  const state = await readSystemdUnitLiveState(env, unit.unitName, "system");
+  if (!state.active && !state.enabled) {
+    return null;
+  }
+  return { scope: "system", unitName: unit.unitName, unitPath: unit.unitPath, ...state };
+}
+
+async function readLiveConflictingSystemScopeUnitBeforeUserUnitInstall(
+  env: GatewayServiceEnv,
+): Promise<RetiredSystemdGatewayConflict | null> {
+  if (isNodeSystemdEnvironment(env)) {
+    return null;
+  }
+  const unitName = `${resolveSystemdServiceName(env)}.service`;
+  const unitPath = await findSystemSystemdUnitPath(env);
+  if (unitPath) {
+    const canonical = await readLiveSystemdGatewayConflict(env, { unitName, unitPath });
+    if (canonical) {
+      return canonical;
+    }
+  }
+  const owned = await findMarkerOwnedSystemSystemdUnit();
+  if (!owned) {
+    return null;
+  }
+  return await readLiveSystemdGatewayConflict(env, owned);
+}
+
+async function retireConflictingSystemScopeUnitBeforeUserUnitInstall(
+  env: GatewayServiceEnv,
+  unit: RetiredSystemdGatewayConflict | null,
+): Promise<RetiredSystemdGatewayConflict | null> {
+  if (!unit) {
+    return null;
+  }
+  const res = await execSystemctl(["disable", "--now", unit.unitName], env);
+  if (res.code !== 0) {
+    const detail = readSystemctlDetail(res);
+    throw new Error(
+      `system-scope ${unit.unitName} already exists at ${unit.unitPath}; run \`sudo systemctl disable --now ${unit.unitName}\` before installing the user service: ${detail || "unknown error"}`,
+    );
+  }
+  return unit;
+}
+
+async function readSystemdUserInstallArtifactSnapshots(
+  env: GatewayServiceEnv,
+): Promise<SystemdUserInstallArtifactSnapshot[]> {
+  const stateDir = resolveStateDir(env as NodeJS.ProcessEnv);
+  const unitPath = resolveSystemdUnitPath(env);
+  const paths = [
+    unitPath,
+    `${unitPath}.bak`,
+    resolveSystemdEnvironmentFilePath({ stateDir, environment: env }),
+  ];
+  return await Promise.all(
+    paths.map(async (pathname) => {
+      try {
+        const [content, stat] = await Promise.all([
+          fs.readFile(pathname, "utf8"),
+          fs.stat(pathname),
+        ]);
+        return { path: pathname, content, mode: stat.mode & 0o777 };
+      } catch {
+        return { path: pathname, content: null, mode: null };
+      }
+    }),
+  );
+}
+
+async function restoreSystemdUserInstallArtifacts(
+  snapshots: SystemdUserInstallArtifactSnapshot[],
+): Promise<void> {
+  await Promise.all(
+    snapshots.map(async (snapshot) => {
+      if (snapshot.content === null) {
+        await fs.rm(snapshot.path, { force: true });
+        return;
+      }
+      await fs.mkdir(path.dirname(snapshot.path), { recursive: true });
+      await fs.writeFile(snapshot.path, snapshot.content, {
+        encoding: "utf8",
+        mode: snapshot.mode ?? 0o600,
+      });
+      if (snapshot.mode !== null) {
+        await fs.chmod(snapshot.path, snapshot.mode);
+      }
+    }),
+  );
+}
+
 async function writeSystemdUnit({
   env,
   programArguments,
@@ -1048,56 +1227,120 @@ export async function stageSystemdService({
   return { unitPath };
 }
 
-async function activateSystemdService(params: { env: GatewayServiceEnv }) {
-  const serviceName = resolveSystemdServiceName(params.env);
-  const unitName = `${serviceName}.service`;
-  const reloadSystemd = async () => await execSystemctlUser(params.env, ["daemon-reload"]);
-  const throwActivationFailure = (
-    action: "daemon-reload" | "enable" | "restart",
-    result: { stdout: string; stderr: string },
-  ): never => {
-    const detail = readSystemctlDetail(result);
-    if (isSystemdUserScopeUnavailable(detail)) {
-      throw new Error(`systemctl --user unavailable: ${detail || "unknown error"}`.trim());
-    }
-    throw new Error(`systemctl ${action} failed: ${detail || "unknown error"}`.trim());
-  };
-  const reload = await reloadSystemd();
+function throwSystemdActivationFailure(
+  action: "daemon-reload" | "enable" | "restart",
+  result: { stdout: string; stderr: string },
+): never {
+  const detail = readSystemctlDetail(result);
+  if (isSystemdUserScopeUnavailable(detail)) {
+    throw new Error(`systemctl --user unavailable: ${detail || "unknown error"}`.trim());
+  }
+  throw new Error(`systemctl ${action} failed: ${detail || "unknown error"}`.trim());
+}
+
+async function reloadSystemdUserManager(env: GatewayServiceEnv) {
+  const reload = await execSystemctlUser(env, ["daemon-reload"]);
   if (reload.code !== 0) {
-    throwActivationFailure("daemon-reload", reload);
+    throwSystemdActivationFailure("daemon-reload", reload);
   }
+}
 
-  const runAfterReloadRetry = async (action: "enable" | "restart") => {
-    const result = await execSystemctlUser(params.env, [action, unitName]);
-    if (result.code === 0 || !isSystemdUnitMissingDetail(readSystemctlDetail(result))) {
-      return result;
-    }
-    const retryReload = await reloadSystemd();
-    if (retryReload.code !== 0) {
-      throwActivationFailure("daemon-reload", retryReload);
-    }
-    return await execSystemctlUser(params.env, [action, unitName]);
-  };
+async function runSystemdUserActivationAction(
+  env: GatewayServiceEnv,
+  action: "enable" | "restart",
+) {
+  const unitName = `${resolveSystemdServiceName(env)}.service`;
+  const result = await execSystemctlUser(env, [action, unitName]);
+  if (result.code === 0 || !isSystemdUnitMissingDetail(readSystemctlDetail(result))) {
+    return result;
+  }
+  await reloadSystemdUserManager(env);
+  return await execSystemctlUser(env, [action, unitName]);
+}
 
-  const enable = await runAfterReloadRetry("enable");
+async function enablePreparedSystemdService(params: { env: GatewayServiceEnv }) {
+  const enable = await runSystemdUserActivationAction(params.env, "enable");
   if (enable.code !== 0) {
-    throwActivationFailure("enable", enable);
+    throwSystemdActivationFailure("enable", enable);
   }
+}
 
-  const restart = await runAfterReloadRetry("restart");
+async function restartPreparedSystemdService(params: { env: GatewayServiceEnv }) {
+  const restart = await runSystemdUserActivationAction(params.env, "restart");
   if (restart.code !== 0) {
-    throwActivationFailure("restart", restart);
+    throwSystemdActivationFailure("restart", restart);
   }
+}
+
+async function restoreRetiredSystemUnitAfterUserActivationFailure(
+  env: GatewayServiceEnv,
+  unit: RetiredSystemdGatewayConflict,
+): Promise<string | null> {
+  const replacementUserUnitName = `${resolveSystemdServiceName(env)}.service`;
+  const userDisable = await execSystemctlUser(env, ["disable", "--now", replacementUserUnitName]);
+  const userCleanupError =
+    userDisable.code === 0
+      ? null
+      : `failed to disable replacement user unit ${replacementUserUnitName}: ${readSystemctlDetail(userDisable) || "unknown error"}`;
+  if (!unit.enabled && !unit.active) {
+    return userCleanupError;
+  }
+  const restoreArgs = unit.enabled
+    ? unit.active
+      ? ["enable", "--now", unit.unitName]
+      : ["enable", unit.unitName]
+    : ["start", unit.unitName];
+  const restore = await execSystemctl(restoreArgs, env);
+  if (restore.code !== 0) {
+    const restoreError = `failed to restore system-scope ${unit.unitName}: ${readSystemctlDetail(restore) || "unknown error"}`;
+    return userCleanupError ? `${userCleanupError}; ${restoreError}` : restoreError;
+  }
+  return userCleanupError;
 }
 
 export async function installSystemdService(
   args: GatewayServiceInstallArgs,
 ): Promise<{ unitPath: string }> {
+  const liveSystemUnit = await readLiveConflictingSystemScopeUnitBeforeUserUnitInstall(args.env);
+  const artifactSnapshots = await readSystemdUserInstallArtifactSnapshots(args.env);
   const { unitPath, backedUp } = await writeSystemdUnit(args);
-  await activateSystemdService({ env: args.env });
+  await reloadSystemdUserManager(args.env);
+  let retiredSystemUnit: RetiredSystemdGatewayConflict | null;
+  try {
+    retiredSystemUnit = await retireConflictingSystemScopeUnitBeforeUserUnitInstall(
+      args.env,
+      liveSystemUnit,
+    );
+  } catch (error) {
+    await restoreSystemdUserInstallArtifacts(artifactSnapshots);
+    throw error;
+  }
+  try {
+    await enablePreparedSystemdService({ env: args.env });
+    await restartPreparedSystemdService({ env: args.env });
+  } catch (error) {
+    if (retiredSystemUnit) {
+      const restoreError = await restoreRetiredSystemUnitAfterUserActivationFailure(
+        args.env,
+        retiredSystemUnit,
+      );
+      if (restoreError) {
+        throw new Error(`${formatErrorMessage(error)}; ${restoreError}`, { cause: error });
+      }
+    }
+    throw error;
+  }
   writeFormattedLines(
     args.stdout,
     [
+      ...(retiredSystemUnit
+        ? [
+            {
+              label: "Retired conflicting systemd service",
+              value: `${retiredSystemUnit.unitName} (${retiredSystemUnit.unitPath})`,
+            },
+          ]
+        : []),
       {
         label: "Installed systemd service",
         value: unitPath,
@@ -1155,6 +1398,55 @@ function isRunningAsRoot(): boolean {
   return false;
 }
 
+async function retireConflictingUserScopeUnitForSystemUnit(
+  env: GatewayServiceEnv,
+  unit: InstalledSystemdGatewayConflict | undefined,
+): Promise<RetiredUserSystemdGatewayConflict | null> {
+  if (unit?.scope !== "user") {
+    return null;
+  }
+  const state = await readSystemdUnitLiveState(env, unit.unitName, "user");
+  const res = await execSystemctlUser(env, ["disable", "--now", unit.unitName]);
+  if (res.code !== 0) {
+    throw new Error(
+      `systemctl --user disable --now ${unit.unitName} failed: ${readSystemctlDetail(res) || "unknown error"}`,
+    );
+  }
+  return { ...unit, ...state };
+}
+
+async function removeRetiredUserSystemdGatewayConflict(
+  unit: RetiredUserSystemdGatewayConflict,
+): Promise<void> {
+  try {
+    await fs.unlink(unit.unitPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw error;
+    }
+  }
+}
+
+async function restoreRetiredUserSystemdGatewayConflict(
+  env: GatewayServiceEnv,
+  unit: RetiredUserSystemdGatewayConflict,
+): Promise<void> {
+  if (!unit.enabled && !unit.active) {
+    return;
+  }
+  const restoreArgs = unit.enabled
+    ? unit.active
+      ? ["enable", "--now", unit.unitName]
+      : ["enable", unit.unitName]
+    : ["start", unit.unitName];
+  const restore = await execSystemctlUser(env, restoreArgs);
+  if (restore.code !== 0) {
+    throw new Error(
+      `systemctl --user ${restoreArgs.join(" ")} failed: ${readSystemctlDetail(restore) || "unknown error"}`,
+    );
+  }
+}
+
 async function runSystemdServiceAction(params: {
   stdout: NodeJS.WritableStream;
   env?: GatewayServiceEnv;
@@ -1170,9 +1462,39 @@ async function runSystemdServiceAction(params: {
         `${unitName} is a system-scope unit (${installed.unitPath}); run \`sudo systemctl ${params.action} ${unitName}\` to ${params.action} it`,
       );
     }
+    let retiredUserUnit: RetiredUserSystemdGatewayConflict | null = null;
+    try {
+      retiredUserUnit = await retireConflictingUserScopeUnitForSystemUnit(
+        env,
+        installed.conflictingUnit,
+      );
+    } catch (error) {
+      const conflictingUnit = installed.conflictingUnit;
+      const cleanupTarget = conflictingUnit
+        ? `${conflictingUnit.unitName} (${conflictingUnit.unitPath})`
+        : unitName;
+      params.stdout.write(
+        `${formatLine("Could not retire conflicting systemd service", `${cleanupTarget}: ${formatErrorMessage(error)}`)}\n`,
+      );
+    }
     const res = await execSystemctl([params.action, unitName], env);
     if (res.code !== 0) {
+      if (retiredUserUnit) {
+        await restoreRetiredUserSystemdGatewayConflict(env, retiredUserUnit);
+      }
       throw new Error(`systemctl ${params.action} failed: ${res.stderr || res.stdout}`.trim());
+    }
+    if (retiredUserUnit) {
+      try {
+        await removeRetiredUserSystemdGatewayConflict(retiredUserUnit);
+        params.stdout.write(
+          `${formatLine("Retired conflicting systemd service", `${retiredUserUnit.unitName} (${retiredUserUnit.unitPath})`)}\n`,
+        );
+      } catch (error) {
+        params.stdout.write(
+          `${formatLine("Could not retire conflicting systemd service", `${retiredUserUnit.unitName} (${retiredUserUnit.unitPath}): ${formatErrorMessage(error)}`)}\n`,
+        );
+      }
     }
     params.stdout.write(`${formatLine(params.label, unitName)}\n`);
     return;
