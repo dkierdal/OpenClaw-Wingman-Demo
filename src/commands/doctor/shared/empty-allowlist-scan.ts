@@ -1,7 +1,9 @@
 // Doctor scanner for empty allowlist policies across configured channels and accounts.
 import type { ChannelDoctorEmptyAllowlistAccountContext } from "../../../channels/plugins/types.adapters.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+import { getDoctorChannelCapabilities } from "../channel-capabilities.js";
 import type { DoctorAccountRecord, DoctorAllowFromList } from "../types.js";
+import { hasAllowFromEntries } from "./allowlist.js";
 import { collectEmptyAllowlistPolicyWarningsForAccount } from "./empty-allowlist-policy.js";
 import { asObjectRecord } from "./object.js";
 
@@ -88,9 +90,55 @@ export function scanEmptyAllowlistPolicyWarnings(
     if (isDisabledRecord(channelConfig)) {
       continue;
     }
-    checkAccount(channelConfig, `channels.${channelName}`, channelName);
+    // When every child account has its own populated group allowlist source,
+    // the runtime resolves account ?? parent and never reads an empty parent
+    // list. Skip the false group-policy warning at parent scope while still
+    // checking DM policy. Honor fallback-capable channels where account
+    // allowFrom serves as the effective group sender allowlist.
+    const channelAccounts = asObjectRecord(channelConfig.accounts);
+    const hasAccounts = channelAccounts && Object.keys(channelAccounts).length > 0;
 
-    const accounts = asObjectRecord(channelConfig.accounts);
+    if (hasAccounts) {
+      const caps = getDoctorChannelCapabilities(channelName);
+      const allAccountsOverrideEffectiveGroupAllowFrom = Object.values(channelAccounts).every(
+        (acc) => {
+          if (!acc || typeof acc !== "object") {
+            return false;
+          }
+          // Disabled accounts don't need to override — they're inactive.
+          if ((acc as { enabled?: unknown }).enabled === false) {
+            return true;
+          }
+          const record = acc as DoctorAccountRecord;
+          // Explicit groupAllowFrom always counts
+          if (hasAllowFromEntries(record.groupAllowFrom as DoctorAllowFromList | undefined)) {
+            return true;
+          }
+          // For fallback-capable channels, account-level allowFrom
+          // serves as the effective group sender allowlist.
+          if (caps.groupAllowFromFallbackToAllowFrom) {
+            return hasAllowFromEntries(record.allowFrom as DoctorAllowFromList | undefined);
+          }
+          return false;
+        },
+      );
+
+      if (allAccountsOverrideEffectiveGroupAllowFrom) {
+        // Strip groupPolicy so collectEmptyAllowlistPolicyWarningsForAccount skips
+        // the group-allowlist check — only DM-level warnings remain for the parent.
+        checkAccount(
+          { ...channelConfig, groupPolicy: undefined } as DoctorAccountRecord,
+          `channels.${channelName}`,
+          channelName,
+        );
+      } else {
+        checkAccount(channelConfig, `channels.${channelName}`, channelName);
+      }
+    } else {
+      checkAccount(channelConfig, `channels.${channelName}`, channelName);
+    }
+
+    const accounts = channelAccounts;
     if (!accounts) {
       continue;
     }

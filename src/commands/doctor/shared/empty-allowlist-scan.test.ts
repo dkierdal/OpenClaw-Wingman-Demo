@@ -59,6 +59,151 @@ describe("doctor empty allowlist policy scan", () => {
     ]);
   });
 
+  it("does not warn about parent groupAllowFrom when every account overrides it", () => {
+    const warnings = scanEmptyAllowlistPolicyWarnings(
+      {
+        channels: {
+          signal: {
+            dmPolicy: "open",
+            groupPolicy: "allowlist",
+            accounts: {
+              work: {
+                groupPolicy: "allowlist",
+                groupAllowFrom: ["+1234567890"],
+              },
+              personal: {
+                groupPolicy: "allowlist",
+                groupAllowFrom: ["+1987654321"],
+              },
+            },
+          },
+        },
+      },
+      { doctorFixCommand: "openclaw doctor --fix" },
+    );
+
+    // Parent has empty groupAllowFrom, but every account has its own populated
+    // groupAllowFrom — runtime never reads the parent. No warnings expected.
+    expect(warnings).toStrictEqual([]);
+  });
+
+  it("still warns about parent groupAllowFrom when some accounts lack it", () => {
+    const warnings = scanEmptyAllowlistPolicyWarnings(
+      {
+        channels: {
+          signal: {
+            groupPolicy: "allowlist",
+            accounts: {
+              work: {
+                groupPolicy: "allowlist",
+                groupAllowFrom: ["+1234567890"],
+              },
+              personal: {
+                groupPolicy: "allowlist",
+                // No groupAllowFrom — will fall back to parent
+              },
+            },
+          },
+        },
+      },
+      { doctorFixCommand: "openclaw doctor --fix" },
+    );
+
+    // One account lacks its own groupAllowFrom, so the parent fallback matters.
+    // The personal account also gets its own per-account warning.
+    expect(warnings).toStrictEqual([
+      '- channels.signal.groupPolicy is "allowlist" but groupAllowFrom (and allowFrom) is empty — all group messages will be silently dropped. Add sender IDs to channels.signal.groupAllowFrom or channels.signal.allowFrom, or set groupPolicy to "open".',
+      '- channels.signal.accounts.personal.groupPolicy is "allowlist" but groupAllowFrom (and allowFrom) is empty — all group messages will be silently dropped. Add sender IDs to channels.signal.accounts.personal.groupAllowFrom or channels.signal.accounts.personal.allowFrom, or set groupPolicy to "open".',
+    ]);
+  });
+
+  it("suppresses parent warning when all accounts have allowFrom with fallback enabled", () => {
+    const warnings = scanEmptyAllowlistPolicyWarnings(
+      {
+        channels: {
+          signal: {
+            dmPolicy: "open",
+            groupPolicy: "allowlist",
+            accounts: {
+              work: {
+                groupPolicy: "allowlist",
+                // No groupAllowFrom, but signal allows fallback to allowFrom
+                allowFrom: ["+1234567890"],
+              },
+              personal: {
+                groupPolicy: "allowlist",
+                allowFrom: ["+1987654321"],
+              },
+            },
+          },
+        },
+      },
+      { doctorFixCommand: "openclaw doctor --fix" },
+    );
+
+    // signal has groupAllowFromFallbackToAllowFrom=true, so account-level
+    // allowFrom serves as effective group sender allowlist. No warning expected.
+    expect(warnings).toStrictEqual([]);
+  });
+
+  it("does not suppress parent warning when accounts have allowFrom but fallback is disabled", () => {
+    const warnings = scanEmptyAllowlistPolicyWarnings(
+      {
+        channels: {
+          imessage: {
+            groupPolicy: "allowlist",
+            accounts: {
+              work: {
+                groupPolicy: "allowlist",
+                // imessage has groupAllowFromFallbackToAllowFrom=false
+                allowFrom: ["+1234567890"],
+              },
+            },
+          },
+        },
+      },
+      { doctorFixCommand: "openclaw doctor --fix" },
+    );
+
+    // imessage doesn't allow fallback, so account allowFrom does not override
+    // the parent groupAllowFrom. Parent warning should still fire, and the
+    // work account also gets a per-account warning since its allowFrom is
+    // not a valid group allowlist source for non-fallback channels.
+    expect(warnings).toStrictEqual([
+      '- channels.imessage.groupPolicy is "allowlist" but groupAllowFrom is empty — this channel does not fall back to allowFrom, so all group messages will be silently dropped. Add sender IDs to channels.imessage.groupAllowFrom, or set groupPolicy to "open".',
+      '- channels.imessage.accounts.work.groupPolicy is "allowlist" but groupAllowFrom is empty — this channel does not fall back to allowFrom, so all group messages will be silently dropped. Add sender IDs to channels.imessage.accounts.work.groupAllowFrom, or set groupPolicy to "open".',
+    ]);
+  });
+
+  it("suppresses parent warning when enabled accounts override and disabled account does not", () => {
+    const warnings = scanEmptyAllowlistPolicyWarnings(
+      {
+        channels: {
+          signal: {
+            dmPolicy: "open",
+            groupPolicy: "allowlist",
+            accounts: {
+              work: {
+                groupPolicy: "allowlist",
+                groupAllowFrom: ["+1234567890"],
+              },
+              personal: {
+                enabled: false,
+                groupPolicy: "allowlist",
+                // No groupAllowFrom, but disabled — doesn't count against override
+              },
+            },
+          },
+        },
+      },
+      { doctorFixCommand: "openclaw doctor --fix" },
+    );
+
+    // Disabled accounts are excluded from the override check, so the parent
+    // warning is suppressed even though the disabled account has no allowlist.
+    expect(warnings).toStrictEqual([]);
+  });
+
   it("skips disabled channel and account entries", () => {
     const extraWarningsForAccount = vi.fn(({ prefix }) => [`extra:${prefix}`]);
 
