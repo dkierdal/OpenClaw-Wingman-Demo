@@ -123,7 +123,7 @@ openclaw sessions cleanup --json
 - Cleanup reports short-lived gateway model-run probe cleanup separately as `modelRunPruned`. This uses `session.maintenance.modelRunPruneAfter` (default `24h`; `false` disables) and only matches strict explicit keys shaped like `agent:*:explicit:model-run-<uuid>`.
 
 - `--dry-run`: preview how many entries would be pruned/capped without writing.
-  - In text mode, dry-run prints a per-session action table (`Action`, `Key`, `Age`, `Model`, `Flags`) so you can see what would be kept vs removed. Model-run probe rows that would be removed show action `prune-model-run`.
+  - In text mode, dry-run prints a per-session action table (`Action`, `Key`, `Age`, `Model`, `Flags`) plus a summary grouped by session label so you can see what would be kept vs removed. Model-run probe rows that would be removed show action `prune-model-run`.
 - `--enforce`: apply maintenance even when `session.maintenance.mode` is `warn`.
 - `--fix-missing`: remove entries whose transcript files are missing or header-only/empty, even if they would not normally age/count out yet.
 - `--fix-dm-scope`: when `session.dmScope` is `main`, retire stale peer-keyed direct-DM rows left behind by earlier `per-peer`, `per-channel-peer`, or `per-account-channel-peer` routing. Use `--dry-run` first; applying the cleanup removes those rows from `sessions.json` and preserves their transcripts as deleted archives.
