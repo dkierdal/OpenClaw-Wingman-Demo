@@ -218,6 +218,46 @@ describe("checkQmdBinaryAvailability", () => {
 
     expect(timeoutSpy).toHaveBeenCalledWith(expect.any(Function), MAX_SAFE_TIMEOUT_DELAY_MS);
   });
+
+  it("kills the child and rejects with the abort reason when the signal aborts mid-run", async () => {
+    const child = createMockChild();
+    spawnMock.mockReturnValueOnce(child);
+    const controller = new AbortController();
+
+    const pending = runCliCommand({
+      commandSummary: "qmd query slow",
+      spawnInvocation: { command: "qmd", argv: ["query", "slow", "--json"] },
+      env: process.env,
+      cwd: tempDir,
+      maxOutputChars: 10_000,
+      // Long command timeout: without abort support this would hang for 60s.
+      timeoutMs: 60_000,
+      signal: controller.signal,
+    });
+
+    // Abort while the (never-closing) child is still "running".
+    controller.abort(new Error("memory_search timed out after 15s"));
+
+    await expect(pending).rejects.toThrow("memory_search timed out after 15s");
+    expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+  });
+
+  it("rejects immediately without spawning when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort(new Error("memory_search timed out after 15s"));
+
+    await expect(
+      runCliCommand({
+        commandSummary: "qmd query test",
+        spawnInvocation: { command: "qmd", argv: ["query", "test", "--json"] },
+        env: process.env,
+        cwd: tempDir,
+        maxOutputChars: 10_000,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("memory_search timed out after 15s");
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("runCliCommand", () => {
