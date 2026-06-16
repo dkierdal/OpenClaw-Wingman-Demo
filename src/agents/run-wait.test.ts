@@ -190,6 +190,21 @@ describe("readLatestAssistantReply", () => {
 
     expect(result).toBe("Hi there");
   });
+
+  it("preserves chat.history truncation markers on latest assistant replies", async () => {
+    callGatewayMock.mockResolvedValue({
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Partial reply\n...(truncated)..." }],
+        },
+      ],
+    });
+
+    const result = await readLatestAssistantReply({ sessionKey: "agent:main:child" });
+
+    expect(result).toBe("Partial reply\n...(truncated)...");
+  });
 });
 
 describe("waitForAgentRun", () => {

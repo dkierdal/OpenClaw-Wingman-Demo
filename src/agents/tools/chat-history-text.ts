@@ -47,5 +47,7 @@ export function extractAssistantText(message: unknown): string | undefined {
   // should not have its content rewritten with error templates (#13935).
   const errorContext = stopReason === "error";
 
-  return joined ? sanitizeUserFacingText(joined, { errorContext }) : undefined;
+  return joined
+    ? sanitizeUserFacingText(joined, { errorContext, preserveDisplayTruncationMarkers: true })
+    : undefined;
 }

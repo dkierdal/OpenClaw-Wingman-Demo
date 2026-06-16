@@ -1,3 +1,4 @@
+import { findFenceSpanAt, parseFenceSpans } from "../../../packages/markdown-core/src/fences.js";
 /**
  * Converts raw provider/transport errors into concise user-facing copy.
  */
@@ -54,6 +55,17 @@ const MODEL_CAPACITY_ERROR_USER_MESSAGE =
 const OVERLOADED_ERROR_USER_MESSAGE =
   "The AI service is temporarily overloaded. Please try again in a moment.";
 const TOOL_CALLS_OMITTED_PLACEHOLDER_LINE_RE = /^[ \t]*\[tool calls omitted\][ \t]*$/i;
+const DISPLAY_TRUNCATION_MARKER_LINE_RE = /^[ \t]*\.\.\.\(truncated\)\.\.\.[ \t]*$/i;
+const TRUNCATION_SENTINEL_LINE_PATTERNS = [
+  /^[ \t]*\.\.\.\s*\([^)]*truncated[^)]*\)(?:\s*\.\.\.)?[ \t]*$/i,
+  /^[ \t]*\u2026\([^)]*truncated[^)]*\)\u2026[ \t]*$/i,
+  /^[ \t]*\.\.\.\[[^\]]*truncated[^\]]*\]\.\.\.[ \t]*$/i,
+  /^[ \t]*\.\.\.\s*<truncated>[ \t]*$/i,
+  /^[ \t]*\[\.\.\.,?\s*\d+\s+(?:more\s+)?(?:characters?|chars?|tokens?)\s+truncated(?:;[^\]]*)?\][ \t]*$/i,
+  /^[ \t]*\[\.\.\.truncated,\sread\s.+\sfor\sfull\scontent\.\.\.\][ \t]*$/i,
+  /^[ \t]*\[\u2026truncated(?:\s[^\]]*)?\][ \t]*$/i,
+  /^[ \t]*\u2026\d+\s+(?:chars?|tokens?)\s+truncated\u2026[ \t]*$/i,
+] as const;
 const ERROR_PREFIX_RE =
   /^(?:error|(?:[a-z][\w-]*\s+)?api\s*error|openai\s*error|anthropic\s*error|gateway\s*error|codex\s*error|request failed|failed|exception)(?:\s+\d{3})?[:\s-]+/i;
 const CONTEXT_OVERFLOW_ERROR_HEAD_RE =
@@ -361,6 +373,42 @@ function stripToolCallsOmittedPlaceholderLines(text: string): string {
   return result;
 }
 
+type SanitizeUserFacingTextOptions = {
+  errorContext?: boolean;
+  preserveDisplayTruncationMarkers?: boolean;
+};
+
+function isTruncationSentinelLine(
+  line: string,
+  opts?: Pick<SanitizeUserFacingTextOptions, "preserveDisplayTruncationMarkers">,
+): boolean {
+  if (opts?.preserveDisplayTruncationMarkers && DISPLAY_TRUNCATION_MARKER_LINE_RE.test(line)) {
+    return false;
+  }
+  return TRUNCATION_SENTINEL_LINE_PATTERNS.some((pattern) => pattern.test(line));
+}
+
+function stripTruncationSentinelLines(
+  text: string,
+  opts?: Pick<SanitizeUserFacingTextOptions, "preserveDisplayTruncationMarkers">,
+): string {
+  const fenceSpans = parseFenceSpans(text);
+  let result = "";
+  let start = 0;
+  while (start < text.length) {
+    const newlineIndex = text.indexOf("\n", start);
+    const end = newlineIndex === -1 ? text.length : newlineIndex + 1;
+    const chunk = text.slice(start, end);
+    const line = chunk.endsWith("\n") ? chunk.slice(0, -1).replace(/\r$/, "") : chunk;
+    const insideFence = findFenceSpanAt(fenceSpans, start) !== undefined;
+    if (insideFence || !isTruncationSentinelLine(line, opts)) {
+      result += chunk;
+    }
+    start = end;
+  }
+  return result;
+}
+
 function collapseConsecutiveDuplicateBlocks(text: string): string {
   const trimmed = text.trim();
   if (!trimmed) {
@@ -405,7 +453,10 @@ export function isLikelyHttpErrorText(raw: string): boolean {
   return HTTP_ERROR_HINTS.some((hint) => message.includes(hint));
 }
 
-export function sanitizeUserFacingText(text: unknown, opts?: { errorContext?: boolean }): string {
+export function sanitizeUserFacingText(
+  text: unknown,
+  opts?: SanitizeUserFacingTextOptions,
+): string {
   const raw = coerceChatContentText(text);
   if (!raw) {
     return raw;
@@ -415,10 +466,11 @@ export function sanitizeUserFacingText(text: unknown, opts?: { errorContext?: bo
   const withoutToolCallXml = stripToolCallXmlTags(stripMinimaxToolCallXml(stripped), {
     stripFunctionCallsXmlPayloads: true,
   });
+  const withoutTruncationSentinels = stripTruncationSentinelLines(withoutToolCallXml, opts);
   // Replay repair may synthesize this placeholder to keep provider transcripts valid.
   // It is internal scaffolding, so drop standalone placeholder lines before delivery
   // while preserving ordinary inline mentions a user may be discussing.
-  const withoutPlaceholder = stripToolCallsOmittedPlaceholderLines(withoutToolCallXml);
+  const withoutPlaceholder = stripToolCallsOmittedPlaceholderLines(withoutTruncationSentinels);
   const withoutInternalTraceLines = errorContext
     ? stripAssistantInternalTraceLines(withoutPlaceholder)
     : withoutPlaceholder;
