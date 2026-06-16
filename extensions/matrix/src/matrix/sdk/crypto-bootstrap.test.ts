@@ -44,7 +44,7 @@ function createBootstrapperDeps() {
       trackVerificationRequest: vi.fn(),
     },
     recoveryKeyStore: {
-      bootstrapSecretStorageWithRecoveryKey: vi.fn(async () => {}),
+      bootstrapSecretStorageWithRecoveryKey: vi.fn<any>(async () => {}),
     },
     decryptBridge: {
       bindCryptoRetrySignals: vi.fn(),
@@ -130,17 +130,6 @@ function createForcedResetHarness(bootstrapCrossSigning: BootstrapCrossSigningMo
     userHasCrossSigningKeys: vi.fn(async () => true),
     getDeviceVerificationStatus: vi.fn(async () => createVerifiedDeviceStatus()),
   });
-}
-
-function expectForcedResetCrossSigningCalls(
-  bootstrapCrossSigning: BootstrapCrossSigningMock,
-  params: { setupNewCall: number; totalCalls: number },
-) {
-  expect(bootstrapCrossSigning).toHaveBeenCalledTimes(params.totalCalls);
-  expectBootstrapCrossSigningCall(bootstrapCrossSigning, params.setupNewCall, {
-    setupNewCrossSigning: true,
-  });
-  expectBootstrapCrossSigningCall(bootstrapCrossSigning, params.totalCalls);
 }
 
 async function bootstrapWithVerificationRequestListener(overrides?: {
@@ -405,14 +394,55 @@ describe("MatrixCryptoBootstrapper", () => {
       "Matrix cross-signing key upload requires UIA; provide matrix.password for m.login.password fallback",
     );
 
+    // SSSS bootstrap is deferred for passwordless forced reset to avoid mutating secret storage
+    // before UIA succeeds (gh-78396).
     expect(deps.recoveryKeyStore.bootstrapSecretStorageWithRecoveryKey).not.toHaveBeenCalled();
+    // Only one cross-signing attempt — the forced reset's internal repair path is blocked for
+    // all forced reset modes including passwordless (gh-78396).
+    expect(bootstrapCrossSigning).toHaveBeenCalledTimes(1);
   });
 
-  it("recreates secret storage and retries a forced reset when stale server SSSS blocks it", async () => {
+  it("does not retry cross-signing when passwordless forced reset hits stale SSSS", async () => {
+    const deps = createBootstrapperDeps();
+    deps.getPassword = vi.fn<() => string | undefined>(() => undefined);
     const bootstrapCrossSigning = vi
       .fn<() => Promise<void>>()
-      .mockRejectedValueOnce(new Error("getSecretStorageKey callback returned falsey"))
-      .mockResolvedValueOnce(undefined);
+      .mockRejectedValueOnce(new Error("getSecretStorageKey callback returned falsey"));
+    const crypto = createCryptoApi({
+      bootstrapCrossSigning,
+      isCrossSigningReady: vi.fn(async () => false),
+      userHasCrossSigningKeys: vi.fn(async () => false),
+      getDeviceVerificationStatus: vi.fn(async () => createVerifiedDeviceStatus()),
+    });
+    const bootstrapper = new MatrixCryptoBootstrapper(
+      deps as unknown as MatrixCryptoBootstrapperDeps<MatrixRawEvent>,
+    );
+
+    const result = await bootstrapper.bootstrap(crypto, {
+      strict: false,
+      forceResetCrossSigning: true,
+      allowSecretStorageRecreateWithoutRecoveryKey: true,
+    });
+
+    // Forced reset failed without repair, so cross-signing is not ready.
+    expect(result.crossSigningReady).toBe(false);
+
+    // SSSS was deferred (passwordless), so no upfront SSSS. Only the cross-signing
+    // reset was attempted — once. The repair retry block is blocked for all forced
+    // reset modes, so no second bootstrapCrossSigning call (gh-78396, gh-93328).
+    expect(bootstrapCrossSigning).toHaveBeenCalledTimes(1);
+    expectBootstrapCrossSigningCall(bootstrapCrossSigning, 1, { setupNewCrossSigning: true });
+    // The repair block was not entered: bootstrapSecretStorageWithRecoveryKey was
+    // called only for the post-cross-signing second pass, not with forceNewSecretStorage.
+    expect(
+      deps.recoveryKeyStore.bootstrapSecretStorageWithRecoveryKey.mock.calls.some(
+        ([, opts]: [unknown, Record<string, unknown>]) => opts.forceNewSecretStorage === true,
+      ),
+    ).toBe(false);
+  });
+
+  it("recreates secret storage upfront and does a single forced cross-signing reset", async () => {
+    const bootstrapCrossSigning = vi.fn<() => Promise<void>>(async () => {});
     const { deps, crypto, bootstrapper } = createForcedResetHarness(bootstrapCrossSigning);
 
     await bootstrapper.bootstrap(crypto, {
@@ -421,17 +451,20 @@ describe("MatrixCryptoBootstrapper", () => {
       allowSecretStorageRecreateWithoutRecoveryKey: true,
     });
 
+    // SSSS is bootstrapped upfront before cross-signing, with recreation allowed so broken
+    // SSSS is repaired before the destructive reset. No repair-block retry needed.
     expect(deps.recoveryKeyStore.bootstrapSecretStorageWithRecoveryKey).toHaveBeenCalledWith(
       crypto,
-      {
+      expect.objectContaining({
         allowSecretStorageRecreateWithoutRecoveryKey: true,
-        forceNewSecretStorage: true,
-      },
+      }),
     );
-    expectForcedResetCrossSigningCalls(bootstrapCrossSigning, {
-      setupNewCall: 2,
-      totalCalls: 3,
-    });
+    // SSSS is bootstrapped again after cross-signing to pick up the newly published keys.
+    expect(deps.recoveryKeyStore.bootstrapSecretStorageWithRecoveryKey).toHaveBeenCalledTimes(2);
+    // Only one forced cross-signing reset — the upfront SSSS fix prevents the repair block
+    // from triggering a second resetCrossSigning (gh-78396).
+    expect(bootstrapCrossSigning).toHaveBeenCalledTimes(1);
+    expectBootstrapCrossSigningCall(bootstrapCrossSigning, 1, { setupNewCrossSigning: true });
   });
 
   it("re-exports cross-signing keys after forced reset creates secret storage", async () => {
@@ -444,16 +477,25 @@ describe("MatrixCryptoBootstrapper", () => {
       allowSecretStorageRecreateWithoutRecoveryKey: true,
     });
 
-    expect(deps.recoveryKeyStore.bootstrapSecretStorageWithRecoveryKey).toHaveBeenCalledWith(
+    // SSSS bootstrapped upfront (before cross-signing) and after (to pick up keys).
+    expect(deps.recoveryKeyStore.bootstrapSecretStorageWithRecoveryKey).toHaveBeenCalledTimes(2);
+    expect(deps.recoveryKeyStore.bootstrapSecretStorageWithRecoveryKey).toHaveBeenNthCalledWith(
+      1,
       crypto,
-      {
+      expect.objectContaining({
         allowSecretStorageRecreateWithoutRecoveryKey: true,
-      },
+      }),
     );
-    expectForcedResetCrossSigningCalls(bootstrapCrossSigning, {
-      setupNewCall: 1,
-      totalCalls: 2,
-    });
+    expect(deps.recoveryKeyStore.bootstrapSecretStorageWithRecoveryKey).toHaveBeenNthCalledWith(
+      2,
+      crypto,
+      expect.objectContaining({
+        allowSecretStorageRecreateWithoutRecoveryKey: true,
+      }),
+    );
+    // No redundant second bootstrapCrossSigning call — no double reset (gh-78396).
+    expect(bootstrapCrossSigning).toHaveBeenCalledTimes(1);
+    expectBootstrapCrossSigningCall(bootstrapCrossSigning, 1, { setupNewCrossSigning: true });
   });
 
   it("trusts the fresh own identity after a forced cross-signing reset", async () => {
