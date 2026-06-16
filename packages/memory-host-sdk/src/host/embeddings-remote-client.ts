@@ -56,8 +56,12 @@ export async function resolveRemoteEmbeddingBearerClient(params: {
         }),
         params.provider,
       );
-  const baseUrl =
-    remoteBaseUrl || normalizeOptionalString(providerConfig?.baseUrl) || params.defaultBaseUrl;
+  const providerBaseUrl =
+    normalizeOptionalString(providerConfig?.baseUrl) ||
+    normalizeOptionalString(
+      (providerConfig as Record<string, unknown> | undefined)?.["baseURL"] as string | undefined,
+    );
+  const baseUrl = remoteBaseUrl || providerBaseUrl || params.defaultBaseUrl;
   const headerOverrides = Object.assign({}, providerConfig?.headers, remote?.headers);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
