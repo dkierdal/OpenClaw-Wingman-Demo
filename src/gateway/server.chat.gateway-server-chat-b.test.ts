@@ -137,14 +137,16 @@ async function fetchHistoryMessages(
   params?: {
     limit?: number;
     maxChars?: number;
+    includeFamily?: boolean;
   },
 ): Promise<unknown[]> {
   const historyRes = await rpcReq<{ messages?: unknown[] }>(ws, "chat.history", {
     sessionKey: "main",
     limit: params?.limit ?? 1000,
     ...(typeof params?.maxChars === "number" ? { maxChars: params.maxChars } : {}),
+    ...(params?.includeFamily === true ? { includeFamily: true } : {}),
   });
-  expect(historyRes.ok).toBe(true);
+  expect(historyRes, JSON.stringify(historyRes.error ?? null)).toMatchObject({ ok: true });
   return historyRes.payload?.messages ?? [];
 }
 
@@ -376,6 +378,224 @@ describe("gateway server chat", () => {
       expect(synthetic.payload?.sessionInfo?.modelProvider).toBeTruthy();
       expect(synthetic.payload?.sessionInfo?.model).toBeTruthy();
       expect(synthetic.payload?.sessionInfo?.contextTokens).toEqual(expect.any(Number));
+    });
+  });
+
+  test("chat.history can include reset ancestor transcripts from the session family", async () => {
+    await withGatewayChatHarness(async ({ ws, createSessionDir }) => {
+      await connectOk(ws);
+      const sessionDir = await createSessionDir();
+      const currentSessionId = "current-thread-session";
+      const ancestorSessionId = "ancestor-thread-session";
+      const startedAt = new Date("2026-01-18T05:00:00.000Z").getTime();
+      await writeSessionStore({
+        entries: {
+          main: {
+            sessionId: currentSessionId,
+            updatedAt: startedAt,
+            sessionStartedAt: startedAt,
+            usageFamilySessionIds: [ancestorSessionId, currentSessionId],
+          },
+        },
+      });
+      await fs.writeFile(
+        path.join(sessionDir, ancestorSessionId + ".jsonl.reset.2026-01-18T04-00-00.000Z"),
+        [
+          JSON.stringify({
+            type: "session",
+            version: 1,
+            id: ancestorSessionId,
+            timestamp: "2026-01-18T04:00:00.000Z",
+            cwd: sessionDir,
+          }),
+          JSON.stringify({
+            message: {
+              role: "user",
+              content: [{ type: "text", text: "ancestor thread context" }],
+              timestamp: startedAt - 60_000,
+            },
+          }),
+        ].join("\n") + "\n",
+        "utf-8",
+      );
+      await fs.writeFile(
+        path.join(
+          sessionDir,
+          ancestorSessionId + "-topic-secret.jsonl.reset.2026-01-18T04-30-00.000Z",
+        ),
+        [
+          JSON.stringify({
+            type: "session",
+            version: 1,
+            id: ancestorSessionId + "-topic-secret",
+            timestamp: "2026-01-18T04:30:00.000Z",
+            cwd: sessionDir,
+          }),
+          JSON.stringify({
+            message: {
+              role: "user",
+              content: [{ type: "text", text: "unrelated topic context" }],
+              timestamp: startedAt - 30_000,
+            },
+          }),
+        ].join("\n") + "\n",
+        "utf-8",
+      );
+      await fs.writeFile(
+        path.join(
+          sessionDir,
+          ancestorSessionId + "-topic-no-header.jsonl.reset.2026-01-18T04-45-00.000Z",
+        ),
+        JSON.stringify({
+          message: {
+            role: "user",
+            content: [{ type: "text", text: "headerless topic context" }],
+            timestamp: startedAt - 15_000,
+          },
+        }) + "\n",
+        "utf-8",
+      );
+      await fs.writeFile(
+        path.join(sessionDir, currentSessionId + ".jsonl"),
+        [
+          JSON.stringify({
+            timestamp: "2026-01-18T04:30:00.000Z",
+            message: {
+              role: "user",
+              content: [
+                "[Inter-session message] sourceSession=agent:main:subagent:child sourceChannel=internal sourceTool=subagent_announce",
+                "stale active announce payload",
+              ].join("\n"),
+              provenance: {
+                kind: "inter_session",
+                sourceSessionKey: "agent:main:subagent:child",
+                sourceTool: "subagent_announce",
+              },
+            },
+          }),
+          JSON.stringify({
+            timestamp: "2026-01-18T04:30:01.000Z",
+            message: {
+              role: "assistant",
+              content: [{ type: "text", text: "stale active announce reply" }],
+            },
+          }),
+          JSON.stringify({
+            message: {
+              role: "user",
+              content: [{ type: "text", text: "current thread context" }],
+              timestamp: startedAt + 60_000,
+            },
+          }),
+        ].join("\n") + "\n",
+        "utf-8",
+      );
+
+      await fs.writeFile(
+        path.join(sessionDir, ancestorSessionId + ".jsonl"),
+        JSON.stringify({
+          message: {
+            role: "user",
+            content: [{ type: "text", text: "ancestor active context" }],
+            timestamp: startedAt - 30_000,
+          },
+        }) + "\n",
+        "utf-8",
+      );
+
+      const defaultHistory = JSON.stringify(await fetchHistoryMessages(ws));
+      expect(defaultHistory).not.toContain("ancestor thread context");
+      expect(defaultHistory).toContain("current thread context");
+
+      const familyHistory = JSON.stringify(await fetchHistoryMessages(ws, { includeFamily: true }));
+      expect(familyHistory).toContain("ancestor thread context");
+      expect(familyHistory).toContain("ancestor active context");
+      expect(familyHistory).toContain("current thread context");
+      expect(familyHistory).not.toContain("unrelated topic context");
+      expect(familyHistory).not.toContain("headerless topic context");
+      expect(familyHistory).not.toContain("stale active announce reply");
+    });
+  });
+
+  test("chat.history caps family transcript targets before reading long lineages", async () => {
+    await withGatewayChatHarness(async ({ ws, createSessionDir }) => {
+      await connectOk(ws);
+      const sessionDir = await createSessionDir();
+      const currentSessionId = "current-capped-family-session";
+      const ancestorSessionIds = Array.from(
+        { length: 35 },
+        (_, index) => `ancestor-capped-family-${String(index).padStart(2, "0")}`,
+      );
+      await writeSessionStore({
+        entries: {
+          main: {
+            sessionId: currentSessionId,
+            updatedAt: Date.now(),
+            usageFamilySessionIds: [...ancestorSessionIds, currentSessionId],
+          },
+        },
+      });
+      for (const [index, sessionId] of ancestorSessionIds.entries()) {
+        await fs.writeFile(
+          path.join(sessionDir, `${sessionId}.jsonl`),
+          `${JSON.stringify({
+            message: {
+              role: "user",
+              content: [{ type: "text", text: `ancestor capped context ${index}` }],
+              timestamp: Date.now() + index,
+            },
+          })}\n`,
+          "utf-8",
+        );
+      }
+      for (const index of [0, 1]) {
+        await fs.writeFile(
+          path.join(sessionDir, `${currentSessionId}.jsonl.reset.2026-01-18T04-0${index}-00.000Z`),
+          [
+            JSON.stringify({
+              type: "session",
+              version: 1,
+              id: currentSessionId,
+              timestamp: `2026-01-18T04:0${index}:00.000Z`,
+              cwd: sessionDir,
+            }),
+            JSON.stringify({
+              message: {
+                role: "user",
+                content: [{ type: "text", text: `current reset capped context ${index}` }],
+                timestamp: Date.now() + 90 + index,
+              },
+            }),
+          ].join("\n") + "\n",
+          "utf-8",
+        );
+      }
+      await fs.writeFile(
+        path.join(sessionDir, `${currentSessionId}.jsonl`),
+        `${JSON.stringify({
+          message: {
+            role: "user",
+            content: [{ type: "text", text: "current capped family context" }],
+            timestamp: Date.now() + 100,
+          },
+        })}\n`,
+        "utf-8",
+      );
+
+      const familyHistory = JSON.stringify(await fetchHistoryMessages(ws, { includeFamily: true }));
+      expect(familyHistory).toContain("ancestor capped context 0");
+      expect(familyHistory).toContain("ancestor capped context 29");
+      expect(familyHistory).not.toContain("ancestor capped context 30");
+      expect(familyHistory).not.toContain("ancestor capped context 34");
+      expect(
+        familyHistory.includes("current reset capped context 0") ||
+          familyHistory.includes("current reset capped context 1"),
+      ).toBe(true);
+      expect(
+        familyHistory.includes("current reset capped context 0") &&
+          familyHistory.includes("current reset capped context 1"),
+      ).toBe(false);
+      expect(familyHistory).toContain("current capped family context");
     });
   });
 
@@ -2737,11 +2957,18 @@ describe("gateway server chat", () => {
 
   test("chat.message.get returns archive-backed rows surfaced by history", async () => {
     await withGatewayChatHarness(async ({ ws, createSessionDir }) => {
-      const sessionDir = await prepareMainHistoryHarness({ ws, createSessionDir });
+      await connectOk(ws);
+      const sessionDir = await createSessionDir();
+      const sessionId = "sess-archive-only";
+      await writeSessionStore({
+        entries: {
+          main: { sessionId, updatedAt: Date.now() },
+        },
+      });
       await fs.writeFile(
-        path.join(sessionDir, "sess-main.jsonl.reset.2026-02-16T22-26-34.000Z"),
+        path.join(sessionDir, `${sessionId}.jsonl.reset.2026-02-16T22-26-34.000Z`),
         [
-          JSON.stringify({ type: "session", version: 1, id: "sess-main" }),
+          JSON.stringify({ type: "session", version: 1, id: sessionId }),
           JSON.stringify({
             id: "msg-archive-full-assistant",
             message: {
