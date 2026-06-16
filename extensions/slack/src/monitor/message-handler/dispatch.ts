@@ -51,6 +51,10 @@ import type { ReplyDispatchKind, ReplyPayload } from "openclaw/plugin-sdk/reply-
 import { resolveInboundLastRouteSessionKey } from "openclaw/plugin-sdk/routing";
 import { danger, logVerbose, shouldLogVerbose, sleep } from "openclaw/plugin-sdk/runtime-env";
 import { resolvePinnedMainDmOwnerFromAllowlist } from "openclaw/plugin-sdk/security-runtime";
+import {
+  loadSessionStore,
+  resolveSessionStoreEntry,
+} from "openclaw/plugin-sdk/session-store-runtime";
 import { normalizeOptionalLowercaseString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { stripReasoningTagsFromText } from "openclaw/plugin-sdk/text-chunking";
 import { reactSlackMessage, removeSlackReaction } from "../../actions.js";
@@ -670,9 +674,24 @@ export async function dispatchPreparedSlackMessage(prepared: PreparedSlackMessag
     },
   });
 
+  let sessionStreamingMode: unknown;
+  const streamSessionKey = prepared.ctxPayload.SessionKey ?? route.sessionKey;
+  if (streamSessionKey) {
+    try {
+      const storePath = resolveStorePath(cfg.session?.store, { agentId: route.agentId });
+      const store = loadSessionStore(storePath, { clone: false });
+      sessionStreamingMode = resolveSessionStoreEntry({
+        store,
+        sessionKey: streamSessionKey,
+      }).existing?.streamingMode;
+    } catch (err) {
+      logVerbose(`slack stream mode session lookup failed: ${String(err)}`);
+    }
+  }
   const slackStreaming = resolveSlackStreamingConfig({
     streaming: account.config.streaming,
     nativeStreaming: resolveChannelStreamingNativeTransport(account.config),
+    sessionStreamingMode,
   });
   const streamThreadHint =
     forcedReplyThreadTs ??
