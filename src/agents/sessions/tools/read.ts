@@ -25,6 +25,7 @@ import type { AgentTool } from "../../runtime/index.js";
 import { formatDimensionNote, resizeImage } from "../../utils/image-resize.js";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.js";
 import { formatPathRelativeToCwdOrAbsolute } from "../../utils/paths.js";
+import { decodeWindowsOutputBuffer } from "../../../infra/windows-encoding.js";
 import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.js";
 import { normalizePositiveLimit } from "./limits.js";
 import { resolveReadPath } from "./path-utils.js";
@@ -34,11 +35,11 @@ import { wrapToolDefinition } from "./tool-definition-wrapper.js";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "./truncate.js";
 
 const readSchema = Type.Object({
-  path: Type.String({ description: "Path to the file to read (relative or absolute)" }),
+  limit: Type.Optional(Type.Number({ description: "Maximum number of lines to read" })),
   offset: Type.Optional(
     Type.Number({ description: "Line number to start reading from (1-indexed)" }),
   ),
-  limit: Type.Optional(Type.Number({ description: "Maximum number of lines to read" })),
+  path: Type.String({ description: "Path to the file to read (relative or absolute)" }),
 });
 export type { ReadToolDetails, ReadToolInput } from "./tool-contracts.js";
 
@@ -119,6 +120,25 @@ function toPosixPath(filePath: string): string {
 
 function quotePosixShellArg(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Decodes a file buffer for the read tool.
+ *
+ * Reuses the existing Windows active-codepage decoder from
+ * `windows-encoding.ts` so the read tool follows the same policy as
+ * subprocess output decoding:
+ *   - Strict UTF-8 first (vast majority of files).
+ *   - On Windows, fall back to the active console code page (e.g. GBK for
+ *     Chinese Windows, Shift_JIS for Japanese Windows).
+ *   - On non-Windows, fall back to UTF-8 with replacement characters.
+ *
+ * This avoids a hard-coded cross-platform CJK encoding order that can
+ * silently misdecode legacy files (e.g. Shift_JIS through GBK) before
+ * the correct decoder is tried.
+ */
+function decodeFileBuffer(buffer: Buffer): string {
+  return decodeWindowsOutputBuffer({ buffer });
 }
 
 function getOpenClawDocsClassification(
@@ -339,7 +359,10 @@ export function createReadToolDefinition(
             } else {
               // Read text content.
               const buffer = await ops.readFile(absolutePath);
-              const textContent = buffer.toString("utf-8");
+              // Decode the file buffer: strict UTF-8 first, then Windows
+              // active-codepage fallback on win32 (reuses the existing
+              // decodeWindowsOutputBuffer policy from windows-encoding.ts).
+              const textContent = decodeFileBuffer(buffer);
               const allLines = textContent.split("\n");
               const totalFileLines = allLines.length;
               // Apply offset if specified. Convert from 1-indexed input to 0-indexed array access.
