@@ -239,8 +239,17 @@ export function aggregateOAuthStatus(
   const statuses = new Set<AuthProfileHealthStatus>(oauth.map((p) => p.status));
   // Priority: expired/missing > expiring > ok > static. Exhaustive — if a
   // new AuthProfileHealthStatus variant is added, the `never` check fires.
+  // When expired profiles coexist with a healthy one (status=ok), prefer
+  // the healthy status so the Control UI badge does not falsely report
+  // expired when a usable OAuth credential exists alongside stale inventory.
   let status: AuthProviderHealthStatus;
-  if (statuses.has("expired")) {
+  const hasHealthy = oauth.some((p) => p.status === "ok");
+  // When a healthy OAuth profile coexists with expired inventory, prefer
+  // the healthy status so the UI does not falsely report expired.  But
+  // expiring profiles still surface so users see approaching expiry.
+  if (hasHealthy) {
+    status = statuses.has("expiring") ? "expiring" : "ok";
+  } else if (statuses.has("expired")) {
     status = "expired";
   } else if (statuses.has("missing")) {
     status = "missing";
