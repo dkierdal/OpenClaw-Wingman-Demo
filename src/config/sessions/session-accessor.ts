@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { resolveAgentIdFromSessionKey } from "../../routing/session-key.js";
 import { emitSessionTranscriptUpdate } from "../../sessions/transcript-events.js";
@@ -7,12 +8,16 @@ import { getRuntimeConfig } from "../io.js";
 import type { OpenClawConfig } from "../types.openclaw.js";
 import {
   resolveSessionFilePath,
+  resolveSessionFilePathOptions,
   resolveSessionTranscriptPath,
   resolveSessionTranscriptPathInDir,
   resolveStorePath,
 } from "./paths.js";
 import { resolveAndPersistSessionFile } from "./session-file.js";
-import type { ResolvedSessionMaintenanceConfig } from "./store-maintenance.js";
+import type {
+  ResolvedSessionMaintenanceConfig,
+  SessionMaintenanceWarning,
+} from "./store-maintenance.js";
 import {
   getSessionEntry,
   cleanupSessionLifecycleArtifacts as cleanupFileSessionLifecycleArtifacts,
@@ -21,6 +26,7 @@ import {
   patchSessionEntry as patchFileSessionEntry,
   readSessionUpdatedAt as readFileSessionUpdatedAt,
   resolveSessionStoreEntry,
+  updateSessionStore as updateFileSessionStore,
   updateSessionStoreEntry as updateFileSessionStoreEntry,
   type SessionLifecycleArtifactCleanupParams,
   type SessionLifecycleArtifactCleanupResult,
@@ -30,6 +36,7 @@ import {
   appendSessionTranscriptEvent,
   appendSessionTranscriptMessage,
 } from "./transcript-append.js";
+import { replayRecentUserAssistantMessages } from "./transcript-replay.js";
 import { streamSessionTranscriptLines } from "./transcript-stream.js";
 import { resolveSessionTranscriptFile } from "./transcript.js";
 import type { SessionEntry } from "./types.js";
@@ -166,6 +173,30 @@ export type SessionEntryPatchOptions = {
   replaceEntry?: boolean;
 };
 
+export type SessionLifecycleTranscriptInfo = {
+  sessionFile?: string;
+  transcriptArchived?: boolean;
+};
+
+export type SessionLifecycleRolloverResult = {
+  previousSessionTranscript: SessionLifecycleTranscriptInfo;
+  sessionEntry: SessionEntry;
+};
+
+type SessionEntryRetirement = {
+  entry: SessionEntry;
+  key: string;
+};
+
+let sessionArchiveRuntimePromise: Promise<
+  typeof import("../../gateway/session-archive.runtime.js")
+> | null = null;
+
+function loadSessionArchiveRuntime() {
+  sessionArchiveRuntimePromise ??= import("../../gateway/session-archive.runtime.js");
+  return sessionArchiveRuntimePromise;
+}
+
 export type SessionEntryPatchContext = {
   /** Present when the patched entry already existed before fallback synthesis. */
   existingEntry?: SessionEntry;
@@ -299,6 +330,99 @@ export async function cleanupSessionLifecycleArtifacts(
   params: SessionLifecycleArtifactCleanupParams,
 ): Promise<SessionLifecycleArtifactCleanupResult> {
   return await cleanupFileSessionLifecycleArtifacts(params);
+}
+
+/**
+ * Persists a runner-driven reset rotation together with transcript replay and
+ * optional cleanup. File storage performs these steps sequentially; database
+ * backends implement this operation as one lifecycle transaction.
+ */
+export async function persistSessionResetLifecycle(params: {
+  agentId?: string;
+  cleanupPreviousTranscript?: boolean;
+  nextEntry: SessionEntry;
+  nextSessionFile: string;
+  previousEntry: SessionEntry;
+  previousSessionId?: string;
+  sessionKey: string;
+  storePath: string;
+}): Promise<{ replayedMessages: number }> {
+  let persistError: Error | undefined;
+  try {
+    await updateFileSessionStore(params.storePath, (store) => {
+      store[params.sessionKey] = params.nextEntry;
+    });
+  } catch (err) {
+    persistError = err instanceof Error ? err : new Error(String(err));
+  }
+
+  const replayedMessages = await replayRecentUserAssistantMessages({
+    sourceTranscript: params.previousEntry.sessionFile,
+    targetTranscript: params.nextSessionFile,
+    newSessionId: params.nextEntry.sessionId,
+  });
+
+  if (params.cleanupPreviousTranscript && params.previousSessionId) {
+    cleanupPreviousResetTranscripts({
+      agentId: params.agentId ?? resolveAgentIdFromSessionKey(params.sessionKey),
+      previousEntry: params.previousEntry,
+      previousSessionId: params.previousSessionId,
+      storePath: params.storePath,
+    });
+  }
+
+  if (persistError) {
+    throw persistError;
+  }
+  return { replayedMessages };
+}
+
+/**
+ * Persists a reply session rollover and returns stable previous-transcript
+ * data for lifecycle hooks. Non-storage runtime cleanup remains with callers.
+ */
+export async function persistSessionRolloverLifecycle(params: {
+  activeSessionKey: string;
+  agentId: string;
+  maintenanceConfig?: ResolvedSessionMaintenanceConfig;
+  onArchiveError?: (error: unknown, sourcePath: string) => void;
+  onMaintenanceWarning?: (warning: SessionMaintenanceWarning) => void | Promise<void>;
+  previousEntry?: SessionEntry;
+  retiredEntry?: SessionEntryRetirement;
+  sessionEntry: SessionEntry;
+  sessionKey: string;
+  storePath: string;
+}): Promise<SessionLifecycleRolloverResult> {
+  await updateFileSessionStore(
+    params.storePath,
+    (store) => {
+      store[params.sessionKey] = {
+        ...store[params.sessionKey],
+        ...params.sessionEntry,
+      };
+      if (params.retiredEntry) {
+        store[params.retiredEntry.key] = params.retiredEntry.entry;
+      }
+      return store[params.sessionKey] ?? params.sessionEntry;
+    },
+    {
+      activeSessionKey: params.activeSessionKey,
+      maintenanceConfig: params.maintenanceConfig,
+      onWarn: params.onMaintenanceWarning,
+    },
+  );
+
+  const previousSessionTranscript = await archivePreviousSessionTranscript({
+    agentId: params.agentId,
+    onArchiveError: params.onArchiveError,
+    previousEntry: params.previousEntry,
+    storePath: params.storePath,
+  });
+
+  return {
+    previousSessionTranscript,
+    sessionEntry: params.sessionEntry,
+  };
 }
 
 /** Reads parsed transcript records from an explicit or derived transcript target. */
@@ -507,6 +631,62 @@ function createFallbackSessionEntry(patch: Partial<SessionEntry>): SessionEntry 
     updatedAt: patch.updatedAt ?? now,
     ...patch,
   };
+}
+
+function cleanupPreviousResetTranscripts(params: {
+  agentId: string;
+  previousEntry: SessionEntry;
+  previousSessionId: string;
+  storePath: string;
+}): void {
+  const transcriptCandidates = new Set<string>();
+  const resolved = resolveSessionFilePath(
+    params.previousSessionId,
+    params.previousEntry,
+    resolveSessionFilePathOptions({
+      agentId: params.agentId,
+      storePath: params.storePath,
+    }),
+  );
+  if (resolved) {
+    transcriptCandidates.add(resolved);
+  }
+  transcriptCandidates.add(resolveSessionTranscriptPath(params.previousSessionId, params.agentId));
+  for (const candidate of transcriptCandidates) {
+    try {
+      fs.unlinkSync(candidate);
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+}
+
+async function archivePreviousSessionTranscript(params: {
+  agentId: string;
+  onArchiveError?: (error: unknown, sourcePath: string) => void;
+  previousEntry?: SessionEntry;
+  storePath: string;
+}): Promise<SessionLifecycleTranscriptInfo> {
+  if (!params.previousEntry?.sessionId) {
+    return {};
+  }
+  const { archiveSessionTranscriptsDetailed, resolveStableSessionEndTranscript } =
+    await loadSessionArchiveRuntime();
+  const archivedTranscripts = archiveSessionTranscriptsDetailed({
+    sessionId: params.previousEntry.sessionId,
+    storePath: params.storePath,
+    sessionFile: params.previousEntry.sessionFile,
+    agentId: params.agentId,
+    reason: "reset",
+    onArchiveError: params.onArchiveError,
+  });
+  return resolveStableSessionEndTranscript({
+    sessionId: params.previousEntry.sessionId,
+    storePath: params.storePath,
+    sessionFile: params.previousEntry.sessionFile,
+    agentId: params.agentId,
+    archivedTranscripts,
+  });
 }
 
 function resolveAccessStorePath(scope: SessionAccessScope): string {
