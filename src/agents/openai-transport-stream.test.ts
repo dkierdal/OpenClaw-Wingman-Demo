@@ -10655,6 +10655,12 @@ describe("buildOpenAICompletionsParams sanitizes reasoning replay fields", () =>
     name: "Grok 4.3",
   } satisfies Model<"openai-completions">;
 
+  const minimaxM3Model = {
+    ...openRouterModel,
+    id: "openrouter/minimax/minimax-m3",
+    name: "MiniMax M3",
+  } satisfies Model<"openai-completions">;
+
   const openAIModel = {
     id: "gpt-5.4-mini",
     name: "GPT-5.4 Mini",
@@ -10935,6 +10941,15 @@ describe("buildOpenAICompletionsParams sanitizes reasoning replay fields", () =>
     const assistant = getAssistantMessage(
       buildReplayParams(customQwenReasoningModel, "reasoning_content"),
     );
+
+    expect(assistant.reasoning_content).toBe("Need to answer politely.");
+    expect(assistant).not.toHaveProperty("reasoning_details");
+    expect(assistant).not.toHaveProperty("reasoning");
+    expect(assistant).not.toHaveProperty("reasoning_text");
+  });
+
+  it("preserves reasoning_content replay for MiniMax M3 via OpenRouter", () => {
+    const assistant = getAssistantMessage(buildReplayParams(minimaxM3Model, "reasoning_content"));
 
     expect(assistant.reasoning_content).toBe("Need to answer politely.");
     expect(assistant).not.toHaveProperty("reasoning_details");
