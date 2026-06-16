@@ -812,4 +812,133 @@ describe("session-memory hook", () => {
     expect(memoryContent).toContain("user: Only message 1");
     expect(memoryContent).toContain("assistant: Only message 2");
   });
+
+  it("preserves standalone delivery-mirror replies with different text (#92563)", async () => {
+    const sessionContent = [
+      JSON.stringify({
+        type: "message",
+        message: { role: "user", content: "Hello" },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "A reply" }],
+        },
+      }),
+      // Standalone delivery-mirror with different visible text — should be preserved
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "A different reply" }],
+          provider: "openclaw",
+          model: "delivery-mirror",
+        },
+      }),
+    ].join("\n");
+    const memoryContent = await readSessionTranscript({ sessionContent });
+
+    expect(memoryContent).toContain("assistant: A reply");
+    expect(memoryContent).toContain("assistant: A different reply");
+  });
+
+  it("dedupes delivery-mirror that duplicates preceding assistant text (#92563)", async () => {
+    // Same text as previous assistant → should be deduped.
+    const sessionContent = [
+      JSON.stringify({
+        type: "message",
+        message: { role: "user", content: "Hello" },
+      }),
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Hi there" }],
+        },
+      }),
+      // delivery-mirror with the same visible text → deduped
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Hi there" }],
+          provider: "openclaw",
+          model: "delivery-mirror",
+        },
+      }),
+    ].join("\n");
+    const memoryContent = await readSessionTranscript({ sessionContent });
+
+    expect(memoryContent).toContain("user: Hello");
+    expect(memoryContent).toContain("assistant: Hi there");
+    const matches = (memoryContent?.match(/assistant: Hi there/g) ?? []).length;
+    expect(matches).toBe(1);
+  });
+
+  it("dedupes consecutive identical assistant messages (#92563)", async () => {
+    const sessionContent = [
+      JSON.stringify({
+        type: "message",
+        message: { role: "user", content: "question" },
+      }),
+      // Raw thinking message
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "Let me think..." },
+            { type: "text", text: "Here is the answer" },
+          ],
+        },
+      }),
+      // Cleaned copy (same visible text)
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "Here is the answer" }],
+        },
+      }),
+    ].join("\n");
+    const memoryContent = await readSessionTranscript({ sessionContent });
+
+    expect(memoryContent).toContain("user: question");
+    expect(memoryContent).toContain("assistant: Here is the answer");
+    const matches = (memoryContent?.match(/assistant: Here is the answer/g) ?? []).length;
+    expect(matches).toBe(1);
+  });
+
+  it("keeps consecutive assistant messages with different text", async () => {
+    const sessionContent = createMockSessionContent([
+      { role: "user", content: "first" },
+      { role: "assistant", content: "Reply A" },
+      { role: "user", content: "second" },
+      { role: "assistant", content: "Reply B" },
+    ]);
+    const memoryContent = await readSessionTranscript({ sessionContent });
+
+    expect(memoryContent).toContain("assistant: Reply A");
+    expect(memoryContent).toContain("assistant: Reply B");
+    const assistantLines = (memoryContent?.match(/^assistant:/gm) ?? []).length;
+    expect(assistantLines).toBe(2);
+  });
+
+  it("keeps repeated assistant reply after an intervening visible user message (#92563)", async () => {
+    // Same assistant text across different turns should NOT be deduped.
+    const sessionContent = createMockSessionContent([
+      { role: "user", content: "Question A" },
+      { role: "assistant", content: "OK" },
+      { role: "user", content: "Question B" },
+      { role: "assistant", content: "OK" },
+    ]);
+    const memoryContent = await readSessionTranscript({ sessionContent });
+
+    expect(memoryContent).toContain("user: Question A");
+    expect(memoryContent).toContain("assistant: OK");
+    expect(memoryContent).toContain("user: Question B");
+    const okCount = (memoryContent?.match(/assistant: OK/g) ?? []).length;
+    expect(okCount).toBe(2);
+  });
 });

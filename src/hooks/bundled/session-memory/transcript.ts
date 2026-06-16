@@ -31,6 +31,7 @@ export async function getRecentSessionContent(
     const lines = content.trim().split("\n");
 
     const allMessages: string[] = [];
+    let lastAssistantText: string | undefined;
     for (const line of lines) {
       try {
         const entry = JSON.parse(line);
@@ -46,8 +47,19 @@ export async function getRecentSessionContent(
               continue;
             }
             const text = extractTextMessageContent(msg.content);
+            // Only dedupe consecutive assistant rows so a reply from a different
+            // turn that happens to repeat the same text is still included.
             if (text && !text.startsWith("/")) {
-              allMessages.push(`${role}: ${text}`);
+              if (role === "assistant") {
+                if (text === lastAssistantText) {
+                  continue;
+                }
+                allMessages.push(`assistant: ${text}`);
+                lastAssistantText = text;
+              } else {
+                allMessages.push(`${role}: ${text}`);
+                lastAssistantText = undefined;
+              }
             }
           }
         }
