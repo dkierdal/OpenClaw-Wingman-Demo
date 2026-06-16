@@ -1057,6 +1057,9 @@ async function sendQueuedChatMessage(
           ...(prepared.skillWorkshopRevision.agentId
             ? { agentId: prepared.skillWorkshopRevision.agentId }
             : {}),
+          ...(prepared.skillWorkshopRevision.scope
+            ? { scope: prepared.skillWorkshopRevision.scope }
+            : {}),
           ...(prepared.agentId ? { targetAgentId: prepared.agentId } : {}),
           instructions: message,
           runId,
@@ -1256,6 +1259,7 @@ function chatSubmitKey(
     message.trim(),
     skillWorkshopRevision?.proposalId ?? "",
     skillWorkshopRevision?.agentId ?? "",
+    skillWorkshopRevision?.scope ?? "",
     attachments.map(attachmentSubmitSignature),
   ]);
 }
