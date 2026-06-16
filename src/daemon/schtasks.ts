@@ -478,9 +478,11 @@ async function isRegisteredScheduledTask(env: GatewayServiceEnv): Promise<boolea
   return res.code === 0;
 }
 
-async function launchFallbackTaskScript(env: GatewayServiceEnv): Promise<void> {
+async function launchFallbackTaskScript(env: GatewayServiceEnv): Promise<boolean> {
   const scriptPath = resolveTaskScriptPath(env);
   const command = await readScheduledTaskCommand(env);
+  let childPid: number | undefined;
+
   if (command?.programArguments.length) {
     const [executable, ...args] = command.programArguments;
     const child = spawn(executable, args, {
@@ -493,16 +495,50 @@ async function launchFallbackTaskScript(env: GatewayServiceEnv): Promise<void> {
       stdio: "ignore",
       windowsHide: true,
     });
+    childPid = child.pid;
     child.unref();
-    return;
+  } else {
+    const child = spawn("cmd.exe", ["/d", "/c", scriptPath], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    childPid = child.pid;
+    child.unref();
   }
 
-  const child = spawn("cmd.exe", ["/d", "/c", scriptPath], {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-  });
-  child.unref();
+  // Wait for the process to start and bind to the port
+  await sleep(2_000);
+
+  // Verify port ownership if we have a PID and port is configured
+  if (childPid) {
+    const taskCommand = await readScheduledTaskCommand(env).catch(() => null);
+    const installedArguments = taskCommand?.programArguments;
+    const port =
+      parsePortFromProgramArguments(installedArguments) ??
+      parsePositivePort(taskCommand?.environment?.OPENCLAW_GATEWAY_PORT) ??
+      resolveConfiguredGatewayPort(env);
+
+    if (port) {
+      const verifiedPids = findVerifiedGatewayListenerPidsOnPortSync(port);
+      if (verifiedPids.length > 0) {
+        // Check if our spawned process is among the verified listeners
+        const isOurProcessListening = verifiedPids.includes(childPid);
+        if (!isOurProcessListening) {
+          // Another process is listening on the port, which means:
+          // 1. Either the foreground gateway is still running (expected case)
+          // 2. Or another gateway process took over the port
+          // In either case, the fallback spawn succeeded but port is occupied
+          return true;
+        }
+        return true;
+      }
+      // No verified listeners on the port after spawn - fallback may have failed
+      return false;
+    }
+  }
+
+  return true;
 }
 
 function resolveConfiguredGatewayPort(env: GatewayServiceEnv): number | null {
@@ -1081,6 +1117,9 @@ async function shouldFallbackScheduledTaskLaunch(params: {
     return { state: "other", signature };
   };
 
+  // Capture baseline process snapshot before /Run to distinguish pre-existing processes
+  const baselineEntries = readWindowsProcessSnapshot();
+
   const hasLaunchEvidence = async (): Promise<boolean> => {
     const command = await readScheduledTaskCommand(params.env).catch(() => null);
     const installedArguments = command?.programArguments;
@@ -1101,11 +1140,24 @@ async function shouldFallbackScheduledTaskLaunch(params: {
     if (!entries) {
       return false;
     }
-    const matchingTaskScriptProcess = entries.some((entry) =>
-      normalizeLowercaseStringOrEmpty(entry.CommandLine ?? "")
-        .replaceAll("/", "\\")
-        .includes(scriptPathNeedle),
-    );
+
+    // Check for task script process that was NOT in baseline (newly started)
+    const matchingTaskScriptProcess = entries.some((entry) => {
+      const commandLine = normalizeLowercaseStringOrEmpty(entry.CommandLine ?? "")
+        .replaceAll("/", "\\");
+      if (!commandLine.includes(scriptPathNeedle)) {
+        return false;
+      }
+      // Check if this process existed in baseline
+      const pid = getSnapshotProcessId(entry);
+      if (!pid) {
+        return false;
+      }
+      // Process is new if it wasn't in baseline
+      return !baselineEntries?.some(
+        (baselineEntry) => getSnapshotProcessId(baselineEntry) === pid,
+      );
+    });
     if (matchingTaskScriptProcess) {
       return true;
     }
@@ -1115,14 +1167,32 @@ async function shouldFallbackScheduledTaskLaunch(params: {
     }
 
     if (!manageGatewayPort) {
-      return installedArguments?.length
-        ? findNodeHostProcessPid(entries, taskPort, installedArguments) != null
-        : false;
+      if (!installedArguments?.length) {
+        return false;
+      }
+      // Check for node host process that was NOT in baseline
+      const currentPid = findNodeHostProcessPid(entries, taskPort, installedArguments);
+      if (!currentPid) {
+        return false;
+      }
+      // Process is new if it wasn't in baseline
+      return !baselineEntries?.some(
+        (baselineEntry) => getSnapshotProcessId(baselineEntry) === currentPid,
+      );
     }
 
-    return installedArguments?.length
-      ? findGatewayTaskProcessPid(entries, taskPort, installedArguments) != null
-      : false;
+    if (!installedArguments?.length) {
+      return false;
+    }
+    // Check for gateway task process that was NOT in baseline
+    const currentPid = findGatewayTaskProcessPid(entries, taskPort, installedArguments);
+    if (!currentPid) {
+      return false;
+    }
+    // Process is new if it wasn't in baseline
+    return !baselineEntries?.some(
+      (baselineEntry) => getSnapshotProcessId(baselineEntry) === currentPid,
+    );
   };
 
   const initial = await readLaunchObservation();
