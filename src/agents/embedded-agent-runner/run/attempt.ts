@@ -103,6 +103,7 @@ import {
   toToolDefinitions,
 } from "../../agent-tool-definition-adapter.js";
 import { recordStructuredReplayTrustForToolCall } from "../../agent-tools.before-tool-call.js";
+import type { HookContext } from "../../agent-tools.before-tool-call.js";
 import {
   createOpenClawCodingTools,
   resolveProcessToolScopeKey,
@@ -221,6 +222,10 @@ import {
   buildEmptyExplicitToolAllowlistError,
   collectExplicitToolAllowlistSources,
 } from "../../tool-allowlist-guard.js";
+import {
+  detectToolHookExternalContentProvenance,
+  mergeToolHookExternalContentProvenance,
+} from "../../tool-hook-external-content.js";
 import { collectReplaySafeToolNames, isAgentToolReplaySafe } from "../../tool-replay-safety.js";
 import { filterRuntimeCompatibleTools } from "../../tool-schema-projection.js";
 import { logRuntimeToolSchemaQuarantine } from "../../tool-schema-quarantine.js";
@@ -1267,11 +1272,19 @@ export async function runEmbeddedAttempt(
         : undefined;
     const toolSearchTargetTranscriptProjections: ToolSearchTargetTranscriptProjection[] = [];
     const cronCreatorToolAllowlist: CronCreatorToolAllowlistEntry[] = [];
+    const initialToolHookExternalContent = detectToolHookExternalContentProvenance([params.prompt]);
+    const promptToolHookContext: HookContext = {
+      agentId: sessionAgentId,
+      ...(initialToolHookExternalContent
+        ? { externalContent: initialToolHookExternalContent }
+        : {}),
+    };
     const toolsRaw = !shouldConstructTools
       ? []
       : (() => {
           const allTools = createOpenClawCodingTools({
             agentId: sessionAgentId,
+            beforeToolCallHookContext: promptToolHookContext,
             ...buildEmbeddedAttemptToolRunContext({ ...params, trace: runTrace }),
             exec: {
               ...params.execOverrides,
@@ -1670,7 +1683,7 @@ export async function runEmbeddedAttempt(
     });
     const uncompactedEffectiveTools = [...uncompactedToolSchemaProjection.tools];
     let effectiveTools = uncompactedEffectiveTools;
-    const catalogToolHookContext = {
+    const catalogToolHookContext: HookContext = {
       agentId: sessionAgentId,
       config: params.config,
       cwd: effectiveCwd,
@@ -1683,6 +1696,9 @@ export async function runEmbeddedAttempt(
         cfg: params.config,
         agentId: sessionAgentId,
       }),
+      ...(initialToolHookExternalContent
+        ? { externalContent: initialToolHookExternalContent }
+        : {}),
       onToolOutcome: params.onToolOutcome,
       allocateToolOutcomeOrdinal: params.allocateToolOutcomeOrdinal,
     };
@@ -3913,6 +3929,17 @@ export async function runEmbeddedAttempt(
         const promptBeforePromptBuildHooks = effectivePrompt;
         const promptBuildPrependContext = hookResult?.prependContext;
         const promptBuildAppendContext = hookResult?.appendContext;
+        const promptBuildExternalContent = detectToolHookExternalContentProvenance([
+          promptBuildPrependContext,
+          promptBuildAppendContext,
+          hookResult?.systemPrompt,
+          hookResult?.prependSystemContext,
+          hookResult?.appendSystemContext,
+        ]);
+        catalogToolHookContext.externalContent = mergeToolHookExternalContentProvenance(
+          catalogToolHookContext.externalContent,
+          promptBuildExternalContent,
+        );
         const hasPromptBuildContext =
           Boolean(promptBuildPrependContext?.trim()) || Boolean(promptBuildAppendContext?.trim());
         {
