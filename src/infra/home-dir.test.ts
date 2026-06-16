@@ -1,6 +1,7 @@
 // Tests OpenClaw home directory resolution.
+import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   expandHomePrefix,
   resolveEffectiveHomeDir,
@@ -8,6 +9,7 @@ import {
   resolveOsHomeDir,
   resolveOsHomeRelativePath,
   resolveRequiredHomeDir,
+  safeCwd,
 } from "./home-dir.js";
 
 describe("resolveEffectiveHomeDir", () => {
@@ -147,7 +149,7 @@ describe("resolveRequiredHomeDir", () => {
       homedir: () => {
         throw new Error("no home");
       },
-      expected: process.cwd(),
+      expected: safeCwd(),
     },
     {
       name: "returns a fully resolved path for OPENCLAW_HOME",
@@ -161,7 +163,7 @@ describe("resolveRequiredHomeDir", () => {
       homedir: () => {
         throw new Error("no home");
       },
-      expected: process.cwd(),
+      expected: safeCwd(),
     },
   ])("$name", ({ env, homedir, expected }) => {
     expect(resolveRequiredHomeDir(env, homedir)).toBe(expected);
@@ -251,7 +253,7 @@ describe("resolveHomeRelativePath", () => {
           throw new Error("no home");
         },
       },
-      expected: path.resolve(process.cwd()),
+      expected: path.resolve(safeCwd()),
     },
   ])("$name", ({ input, opts, expected }) => {
     expect(resolveHomeRelativePath(input, opts)).toBe(expected);
@@ -268,5 +270,37 @@ describe("resolveOsHomeRelativePath", () => {
         } as NodeJS.ProcessEnv,
       }),
     ).toBe(path.resolve("/home/alice/docs"));
+  });
+});
+
+describe("safeCwd", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("returns process.cwd() when cwd is accessible", () => {
+    expect(safeCwd()).toBe(process.cwd());
+  });
+
+  it("falls back to os.homedir() when process.cwd() throws ENOENT", () => {
+    const enoent = new Error("ENOENT: no such file or directory, uv_cwd");
+    (enoent as NodeJS.ErrnoException).code = "ENOENT";
+    vi.spyOn(process, "cwd").mockImplementation(() => {
+      throw enoent;
+    });
+    expect(safeCwd()).toBe(os.homedir());
+  });
+
+  it("uses explicit fallback when provided and cwd is deleted", () => {
+    const enoent = new Error("ENOENT: no such file or directory, uv_cwd");
+    (enoent as NodeJS.ErrnoException).code = "ENOENT";
+    vi.spyOn(process, "cwd").mockImplementation(() => {
+      throw enoent;
+    });
+    expect(safeCwd("/custom/fallback")).toBe("/custom/fallback");
+  });
+
+  it("ignores explicit fallback when cwd is accessible", () => {
+    expect(safeCwd("/should/not/be/used")).toBe(process.cwd());
   });
 });
