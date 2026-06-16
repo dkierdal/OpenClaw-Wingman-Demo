@@ -1752,10 +1752,7 @@ function extractToolResultNameFromSessionRecord(value: unknown): string | undefi
 
 function hasUnavailableMemoryResultInSessionRecord(
   value: unknown,
-  toolsAllow: readonly string[] = [
-    ...DEFAULT_ACTIVE_MEMORY_TOOLS_ALLOW,
-    ...LANCEDB_ACTIVE_MEMORY_TOOLS_ALLOW,
-  ],
+  toolsAllow: readonly string[] = DEFAULT_ACTIVE_MEMORY_TOOLS_ALLOW,
 ): boolean {
   const record = asRecord(value);
   const nestedMessage = asRecord(record?.message);
@@ -1834,10 +1831,7 @@ function createActiveMemoryHookDeadline() {
 
 function hasUsableMemoryResultInSessionRecord(
   value: unknown,
-  toolsAllow: readonly string[] = [
-    ...DEFAULT_ACTIVE_MEMORY_TOOLS_ALLOW,
-    ...LANCEDB_ACTIVE_MEMORY_TOOLS_ALLOW,
-  ],
+  toolsAllow: readonly string[] = DEFAULT_ACTIVE_MEMORY_TOOLS_ALLOW,
 ): boolean {
   const record = asRecord(value);
   const nestedMessage = asRecord(record?.message);
