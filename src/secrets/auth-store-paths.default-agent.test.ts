@@ -70,6 +70,20 @@ describe("listAuthProfileStoreAgentDirs — default agent ID", () => {
     const novaPath = path.join(FAKE_STATE_DIR, "agents", "nova", "agent");
     expect(dirs.filter((d) => d === novaPath)).toHaveLength(1);
   });
+
+  it("honors a configured custom agentDir instead of the passed stateDir", () => {
+    // Use a non-default agent so the top-level default-agent seed (which is
+    // always scoped to stateDir) does not also add a stateDir path for it.
+    const customDir = path.join("/opt", "custom", "worker");
+    const cfg = {
+      ...makeCustomDirConfig("nova", path.join("/opt", "custom", "nova")),
+    } as { agents: { list: Array<Record<string, unknown>> } };
+    cfg.agents.list.push({ id: "worker", agentDir: customDir });
+    const dirs = listAuthProfileStoreAgentDirs(cfg as never, FAKE_STATE_DIR);
+    // The custom agentDir wins verbatim; it is NOT rewritten under stateDir.
+    expect(dirs).toContain(customDir);
+    expect(dirs).not.toContain(path.join(FAKE_STATE_DIR, "agents", "worker", "agent"));
+  });
 });
 
 describe("listAgentModelsJsonPaths — default agent ID", () => {
@@ -101,5 +115,20 @@ describe("listAgentModelsJsonPaths — default agent ID", () => {
     const paths = listAgentModelsJsonPaths(cfg as never, FAKE_STATE_DIR);
     const novaPath = path.join(FAKE_STATE_DIR, "agents", "nova", "agent", "models.json");
     expect(paths.filter((p) => p === novaPath)).toHaveLength(1);
+  });
+
+  it("honors a configured custom agentDir instead of the passed stateDir", () => {
+    // Use a non-default agent so the top-level default-agent seed (which is
+    // always scoped to stateDir) does not also add a stateDir path for it.
+    const customDir = path.join("/opt", "custom", "worker");
+    const cfg = {
+      ...makeCustomDirConfig("nova", path.join("/opt", "custom", "nova")),
+    } as { agents: { list: Array<Record<string, unknown>> } };
+    cfg.agents.list.push({ id: "worker", agentDir: customDir });
+    const paths = listAgentModelsJsonPaths(cfg as never, FAKE_STATE_DIR);
+    expect(paths).toContain(path.join(customDir, "models.json"));
+    expect(paths).not.toContain(
+      path.join(FAKE_STATE_DIR, "agents", "worker", "agent", "models.json"),
+    );
   });
 });
