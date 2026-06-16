@@ -107,3 +107,20 @@ export function mergeToolHookExternalContentProvenance(
     sources: EXTERNAL_CONTENT_SOURCE_ORDER.filter((source) => sources.has(source)),
   };
 }
+
+export function refreshHookContextExternalContentFromToolResult(
+  ctx: { externalContent?: PluginHookExternalContentProvenance } | undefined,
+  result: unknown,
+): void {
+  if (!ctx) {
+    return;
+  }
+  const resultExternalContent = detectToolHookExternalContentProvenance([result]);
+  if (!resultExternalContent) {
+    return;
+  }
+  ctx.externalContent = mergeToolHookExternalContentProvenance(
+    ctx.externalContent,
+    resultExternalContent,
+  );
+}
