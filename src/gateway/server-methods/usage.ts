@@ -1335,7 +1335,8 @@ export const usageHandlers: GatewayRequestHandlers = {
         }
         const hiddenSession = hiddenSessions[hiddenIndex];
         const merged = mergedEntries[hiddenSession.entryIndex];
-        const usage = usageByEntryIndex[hiddenSession.entryIndex] ?? createEmptySessionCostSummary();
+        const usage =
+          usageByEntryIndex[hiddenSession.entryIndex] ?? createEmptySessionCostSummary();
         usage.sessionId = merged.sessionId;
         usage.sessionFile = merged.sessionFile;
         mergeSessionUsageInto(usage, summary);
