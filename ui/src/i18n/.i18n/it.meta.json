@@ -64,12 +64,12 @@
     "workboard.unknownStatus",
     "workboard.viewDetails"
   ],
-  "generatedAt": "2026-06-14T04:03:18.366Z",
+  "generatedAt": "2026-06-15T12:29:49.960Z",
   "locale": "it",
   "model": "claude-opus-4-8",
   "provider": "anthropic",
-  "sourceHash": "cea79b090b14fca4ad1e3e07dc5dcd7f964b1f199fd028938e41054dc5167457",
-  "totalKeys": 1377,
-  "translatedKeys": 1314,
+  "sourceHash": "4d988beb7373b071397654c86803387eaf8502d9d2fe8772d1bf0aca2e0c6e41",
+  "totalKeys": 1381,
+  "translatedKeys": 1318,
   "workflow": 1
 }
