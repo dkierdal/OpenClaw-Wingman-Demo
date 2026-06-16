@@ -724,12 +724,21 @@ async function execSystemctlUser(
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   const { machineUser, preferMachineScope } = resolveSystemctlUserScope(env);
 
-  // Under sudo-to-root, prefer the invoking non-root user's scope directly via machine scope.
+  // Under sudo-to-root, prefer the invoking non-root user's scope via machine scope.
+  // If the machine scope fails with a unit-not-found error, fall back to bare --user:
+  // a stale SUDO_USER from a prior sudo escalation must not prevent commands from
+  // reaching root's own user manager when the unit was installed there (#81410).
   if (preferMachineScope && machineUser) {
     const machineScopeArgs = resolveSystemctlMachineUserScopeArgs(machineUser);
     if (machineScopeArgs.length > 0) {
-      // Do not fall through to bare --user: under sudo that can target root's user manager.
-      return await execSystemctl([...machineScopeArgs, ...args], env);
+      const machineResult = await execSystemctl([...machineScopeArgs, ...args], env);
+      if (
+        machineResult.code === 0 ||
+        !isSystemdUnitMissingDetail(readSystemctlDetail(machineResult))
+      ) {
+        return machineResult;
+      }
+      // Unit not found in the sudo user's scope; fall through to bare --user.
     }
   }
 
